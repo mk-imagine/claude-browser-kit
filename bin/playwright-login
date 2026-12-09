@@ -61,7 +61,8 @@ The password never reaches Claude:
   folder. So after submitting, the helper waits for the page to drop the
   password (clearing it from every password field if it stays, closing the tab
   as a last resort, or if the page put it in its address), clears the network
-  log, and deletes every file in the output folder that contains it.
+  log, and deletes every file in the output folder that contains it. A check
+  of the page that fails counts as the password still there, never as gone.
 - A run that stops between the fill and that point, for any reason, a signal
   included, takes the password off the page before it exits: it clears the
   password fields if that is enough, else closes the tab, else the browser. A
@@ -511,7 +512,9 @@ def login(opts):
     say(f"login page {url}")
     user, secret = fetch_login(url, opts.username, source)
 
-    exposed = None   # "filling" once fill-secret starts, "filled" once it returns, None again once the page is clean
+    # Where the password may be: "filling" once fill-secret starts (it may land after any check), "filled" once it
+    # returns, "stuck" once settle() could not get it off the page, None again once the page was found clean.
+    exposed = None
     try:
         if opts.user:
             b.cli("--raw", "fill", opts.user, user)
@@ -525,12 +528,16 @@ def login(opts):
         say(f"filled the login {user!r} and submitted it")
         if p.returncode != 0:   # a navigation can end the command early, so look at the page regardless
             say("the submit step reported: " + (p.stdout + p.stderr).decode(errors="replace").strip()[-200:])
-        settle(b, secret)
+        why = settle(b, secret)
+        if why:
+            exposed = "stuck"
+            raise Stop(why)
         exposed = None
+        landed(b)
     finally:
         quiet_signals()
         if exposed:
-            take_off_page(b, secret, fill_cut_short=exposed == "filling")
+            take_off_page(b, secret, close_at_once=exposed in ("filling", "stuck"))
         cleanup(b, secret)
 
 
@@ -579,25 +586,37 @@ def username_step(opts):
         say("no password field yet: take a snapshot to see the next step")
 
 
+NOT_CLEAN = {"address": "the site put the password in the page's address",
+             "page": "the password stayed on the page after its password fields were cleared",
+             "unknown": "the page could not be checked for the password"}
+
+
 def settle(b, secret):
-    """Wait for the page to drop the password, then take it off the page if it has not."""
+    """Wait for the page to drop the password, and clear its password fields if it does not. Returns None once the
+    page was checked and found clean, else why it was not, for the caller to close it. A check that fails is
+    never taken as clean: it is tried again until the time is up."""
     deadline = time.monotonic() + SETTLE
     while True:
         time.sleep(1)
-        if holds(b.cli("--raw", "eval", "location.href", check=False).stdout, secret):
-            b.cli("--raw", "tab-close", check=False)
-            raise Stop("the site put the password in the page's address, so the tab was closed; "
-                       "open a new one with playwright-cli tab-new")
-        if not holds(b.cli("--raw", "snapshot", check=False).stdout, secret):
+        state = page_check(b, secret)
+        if state in ("clean", "address") or time.monotonic() >= deadline:
             break
-        if time.monotonic() >= deadline:
-            b.cli("--raw", "run-code", CLEAR, check=False)
-            if holds(b.cli("--raw", "snapshot", check=False).stdout, secret):
-                b.cli("--raw", "tab-close", check=False)
-                raise Stop("the password stayed on the page after clearing its password fields, so the tab "
-                           "was closed; open a new one with playwright-cli tab-new")
-            say(f"the page still held the password after {SETTLE:.0f}s, so its password fields were cleared")
-            break
+    if state == "address":
+        return NOT_CLEAN[state]
+    if state != "clean":
+        b.cli("--raw", "run-code", CLEAR, check=False, timeout=CLEANUP_TIMEOUT)
+        after = page_check(b, secret)
+        if after != "clean":
+            return NOT_CLEAN[after]
+        RECORD["cleared"] = "fields"
+        say(f"the page still held the password after {SETTLE:.0f}s, so its password fields were cleared"
+            if state == "page" else
+            f"the page could not be checked for {SETTLE:.0f}s, so its password fields were cleared to be safe")
+    return None
+
+
+def landed(b):
+    """Report where the page ended up."""
     now = b.eval_json(PAGE_NOW)
     RECORD["landed"] = page_address(now["url"])
     say(f"the page is now {now['url']} ({now['title']!r})")
@@ -629,10 +648,11 @@ def close_page(b):
     return None
 
 
-def take_off_page(b, secret, fill_cut_short):
+def take_off_page(b, secret, close_at_once):
     """For a run that stopped after the password went into the page and before the page was found clean: clear
-    the password fields if that is enough, else close the tab, else the browser."""
-    if not fill_cut_short:   # a fill cut short may land after any check, so close at once
+    the password fields if that is enough, else close the tab, else the browser. close_at_once: for a fill cut
+    short, which may land after any check, and for a page settle() could not get the password off."""
+    if not close_at_once:
         state = page_check(b, secret)
         if state == "clean":
             return
@@ -640,19 +660,19 @@ def take_off_page(b, secret, fill_cut_short):
             b.cli("--raw", "run-code", CLEAR, check=False, timeout=CLEANUP_TIMEOUT)
             if page_check(b, secret) == "clean":
                 RECORD["cleared"] = "fields"
-                say("the run stopped with the password still on the page, so its password fields were cleared")
+                say("the password was still on the page, so its password fields were cleared")
                 return
     closed = close_page(b)
     RECORD["cleared"] = f"{closed} closed" if closed else "failed"
     if closed == "tab":
-        say("the run stopped before the password was off the page, so the tab was closed; "
-            "open a new one with playwright-cli tab-new")
+        say("the password could still be on the page, so the tab was closed; open a new one with playwright-cli "
+            "tab-new")
     elif closed == "browser":
-        say("the run stopped before the password was off the page, and the tab would not close, so the browser "
-            "was closed, which signed it out; open it again with playwright-cli open")
+        say("the password could still be on the page and the tab would not close, so the browser was closed, "
+            "which signed it out; open it again with playwright-cli open")
     else:
-        say("the run stopped before the password was off the page, and the browser could not be closed: do not "
-            "read the page; ask the user to run playwright-cli close")
+        say("the password could still be on the page, and the browser could not be closed: do not read the page; "
+            "ask the user to run playwright-cli close")
 
 
 def cleanup(b, secret):

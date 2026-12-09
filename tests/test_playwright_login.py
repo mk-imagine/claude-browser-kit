@@ -92,7 +92,8 @@ while True:
 # password in the field (until cleared), "stuck" keeps it even when cleared, "url" puts it in the address.
 # "signal_on" names one step (fill, fill-secret, submit, snapshot) after which the page sends the helper SIGTERM,
 # once, as Claude Code does when a command times out or the user presses Esc. "fill_partly": fill-secret fills the
-# field, then fails. "snapshot_fails", "tab_close_fails", "close_fails": those commands fail.
+# field, then fails. "snapshot_fails" (true, or how many times), "href_fails", "tab_close_fails", "close_fails":
+# those commands fail, as they can while a page navigates.
 FAKE_CLI = r"""#!{python}
 import json, os, pathlib, sys
 state = pathlib.Path(os.environ["FAKE_STATE"])
@@ -152,6 +153,8 @@ elif cmd == "eval":
     elif "requestSubmit" in fn:
         submit()
     elif fn == "location.href":
+        if page.get("href_fails"):
+            print("### Error: Execution context was destroyed"); sys.exit(1)
         print(json.dumps(page["url"]))
     elif "document.title" in fn:
         print(json.dumps(json.dumps({{"url": page["url"], "title": page["title"], "fields": page["fields"]}})))
@@ -159,6 +162,8 @@ elif cmd in ("press", "click"):
     snapshot_file(); submit()
 elif cmd == "snapshot":
     if page.get("snapshot_fails"):
+        if page["snapshot_fails"] is not True:
+            page["snapshot_fails"] -= 1; save()
         print("### Error: Execution context was destroyed, most likely because of a navigation"); sys.exit(1)
     sys.stdout.buffer.write((f'- textbox "Password" [ref=e6]: {{page["value"]}}' if page["fields"]
                              else '- heading "Home"').encode())
@@ -508,6 +513,54 @@ class Interrupted(unittest.TestCase):
         self.assertFalse({"run-code", "tab-close", "close"} & set(self.f.commands()))
         self.assertEqual(use["result"], "terminated")
         self.assertNotIn("cleared", use)
+
+
+class Settle(unittest.TestCase):
+    """After submitting, a check of the page that fails never counts as the password gone."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.f = Fake(pathlib.Path(self.tmp.name))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    assertNoSecret = Login.assertNoSecret
+
+    def test_a_snapshot_that_keeps_failing_closes_the_tab(self):
+        self.f.page(after="stay", snapshot_fails=True)
+        rc, out = self.f.run("--password", "e6")
+        self.assertEqual(rc, 1, out)
+        self.assertNoSecret(out)
+        self.assertTrue(self.f.page_state().get("closed"))
+        self.assertIn("the page could not be checked for the password", out)
+        self.assertEqual(self.f.uses()[-1]["cleared"], "tab closed")
+
+    def test_a_snapshot_that_fails_once_is_tried_again(self):
+        self.f.page(after="stay", snapshot_fails=1)   # a navigation, say: the next check sees the password
+        rc, out = self.f.run("--password", "e6")
+        self.assertEqual(rc, 0, out)
+        self.assertNoSecret(out)
+        self.assertEqual(self.f.page_state()["value"], "")
+        self.assertIn("its password fields were cleared", out)
+        self.assertEqual(self.f.uses()[-1]["cleared"], "fields")
+
+    def test_an_address_that_cannot_be_read_closes_the_tab(self):
+        self.f.page(after="url", href_fails=True)   # the password went into the address, which cannot be read
+        rc, out = self.f.run("--password", "e6")
+        self.assertEqual(rc, 1, out)
+        self.assertNoSecret(out)
+        self.assertTrue(self.f.page_state().get("closed"))
+        self.assertIn("could not be checked", out)
+
+    def test_a_tab_that_will_not_close_closes_the_browser(self):
+        self.f.page(after="stuck", tab_close_fails=True)
+        rc, out = self.f.run("--password", "e6")
+        self.assertEqual(rc, 1, out)
+        self.assertNoSecret(out)
+        self.assertTrue(self.f.page_state().get("browser_closed"))
+        self.assertIn("the password stayed on the page after its password fields were cleared", out)
+        self.assertEqual(self.f.uses()[-1]["cleared"], "browser closed")
 
 
 SIG = "c2lnbmF0dXJl-" + "Zm9v" * 6     # the answer's signature: never printed, never an argument
