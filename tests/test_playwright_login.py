@@ -90,6 +90,9 @@ while True:
 
 # The login page. "after" decides what submitting does: "navigate" leaves the form, "stay" keeps the
 # password in the field (until cleared), "stuck" keeps it even when cleared, "url" puts it in the address.
+# "signal_on" names one step (fill, fill-secret, submit, snapshot) after which the page sends the helper SIGTERM,
+# once, as Claude Code does when a command times out or the user presses Esc. "fill_partly": fill-secret fills the
+# field, then fails. "snapshot_fails", "tab_close_fails", "close_fails": those commands fail.
 FAKE_CLI = r"""#!{python}
 import json, os, pathlib, sys
 state = pathlib.Path(os.environ["FAKE_STATE"])
@@ -101,6 +104,12 @@ with open(state / "cli-calls.jsonl", "a") as f:
 raw = args[0] == "--raw"
 cmd, rest = (args[1], args[2:]) if raw else (args[0], args[1:])
 def save(): (state / "page.json").write_text(json.dumps(page))
+def maybe_signal(step):
+    if page.get("signal_on") == step and not page.get("signaled"):
+        page["signaled"] = True; save()
+        os.kill(os.getppid(), __import__("signal").SIGTERM)
+        __import__("time").sleep(10)   # the helper ends this command when it stops
+def blank(): page.update(url="about:blank", title="", value="", fields=0)
 def snapshot_file():   # what a real action writes to the output folder
     out = pathlib.Path(os.environ["FAKE_OUTDIR"]); out.mkdir(parents=True, exist_ok=True)
     (out / f"page-{{len(list(out.iterdir()))}}.yml").write_text(f'- textbox "Password": {{page["value"]}}\n',
@@ -114,6 +123,7 @@ def submit():
     elif page["after"] == "url":
         page["url"] = "https://example.com/?p=" + __import__("urllib.parse").parse.quote_plus(page["value"])
     save()
+    maybe_signal("submit")
 if cmd == "passkey-answer":
     if not page.get("held") or page.get("gave_up"):   # gave_up: the page stopped waiting while KeePassXC asked
         print(json.dumps("no passkey request is waiting: the page stopped waiting, or never asked")); sys.exit(1)
@@ -123,8 +133,12 @@ elif cmd == "fill-secret":
     if page.get("fill_fails"):
         sys.stderr.buffer.write(("error filling " + stdin.strip()).encode()); sys.exit(1)
     page["value"] = stdin[:-1]; save()
+    if page.get("fill_partly"):
+        sys.stderr.buffer.write(b"### Error: the page changed while filling"); sys.exit(1)
+    maybe_signal("fill-secret")
 elif cmd == "fill":
     page["user"] = rest[1]; save()
+    maybe_signal("fill")
 elif cmd == "eval":
     fn = rest[0]
     if "__pwPasskey.pending()" in fn:
@@ -144,13 +158,22 @@ elif cmd == "eval":
 elif cmd in ("press", "click"):
     snapshot_file(); submit()
 elif cmd == "snapshot":
+    if page.get("snapshot_fails"):
+        print("### Error: Execution context was destroyed, most likely because of a navigation"); sys.exit(1)
     sys.stdout.buffer.write((f'- textbox "Password" [ref=e6]: {{page["value"]}}' if page["fields"]
                              else '- heading "Home"').encode())
+    maybe_signal("snapshot")
 elif cmd == "run-code":
     if page["after"] != "stuck":
         page["value"] = ""; save()
-elif cmd == "tab-close":
-    page.update(closed=True); save()
+elif cmd == "tab-close":   # like the real one: a blank page takes its place
+    if page.get("tab_close_fails"):
+        print("### Error: the tab did not close"); sys.exit(1)
+    blank(); page.update(closed=True); save()
+elif cmd == "close":
+    if page.get("close_fails"):
+        print("### Error: the browser did not close"); sys.exit(1)
+    blank(); page.update(browser_closed=True); save()
 """
 
 FAKE_OSASCRIPT = r"""#!{python}
@@ -418,6 +441,75 @@ class Login(unittest.TestCase):
         self.assertIn("not on this computer", out)
 
 
+class Interrupted(unittest.TestCase):
+    """A run that stops after the password went into the page takes it off the page before it exits."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.f = Fake(pathlib.Path(self.tmp.name))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    assertNoSecret = Login.assertNoSecret
+
+    def interrupt(self, **page):
+        self.f.page(**page)
+        rc, out = self.f.run("--user", "e4", "--password", "e6")
+        self.assertEqual(rc, 1, out)
+        self.assertNoSecret(out)
+        self.assertIn("requests", self.f.commands())   # the usual cleanup ran too
+        return out, self.f.page_state(), self.f.uses()[-1]
+
+    def test_a_signal_after_the_fill_clears_the_password_fields(self):
+        out, page, use = self.interrupt(after="stay", signal_on="submit")
+        self.assertEqual(page["value"], "")
+        self.assertFalse(page.get("closed"))
+        self.assertIn("so its password fields were cleared", out)
+        self.assertEqual((use["result"], use["cleared"]), ("terminated", "fields"))
+
+    def test_a_signal_during_the_fill_closes_the_tab_at_once(self):
+        out, page, use = self.interrupt(signal_on="fill-secret")
+        self.assertTrue(page.get("closed"))
+        self.assertNotIn("run-code", self.f.commands())   # a fill cut short could land after the clearing
+        self.assertIn("so the tab was closed", out)
+        self.assertEqual((use["result"], use["cleared"]), ("terminated", "tab closed"))
+
+    def test_a_fill_that_failed_after_filling_is_cleared(self):
+        out, page, use = self.interrupt(after="stay", fill_partly=True)
+        self.assertEqual(page["value"], "")
+        self.assertIn("filling the password failed", out)
+        self.assertEqual((use["result"], use["cleared"]), ("stopped", "fields"))
+
+    def test_a_password_that_survives_clearing_closes_the_tab(self):
+        out, page, use = self.interrupt(after="stuck", signal_on="submit")
+        self.assertTrue(page.get("closed"))
+        self.assertEqual(use["cleared"], "tab closed")
+
+    def test_a_page_that_cannot_be_checked_is_closed(self):
+        out, page, use = self.interrupt(after="stay", signal_on="submit", snapshot_fails=True)
+        self.assertTrue(page.get("closed"))
+        self.assertEqual(use["cleared"], "tab closed")
+
+    def test_a_tab_that_will_not_close_closes_the_browser(self):
+        out, page, use = self.interrupt(after="stuck", signal_on="submit", tab_close_fails=True)
+        self.assertTrue(page.get("browser_closed"))
+        self.assertIn("the browser was closed, which signed it out", out)
+        self.assertEqual(use["cleared"], "browser closed")
+
+    def test_a_browser_that_cannot_be_closed_is_reported(self):
+        out, page, use = self.interrupt(after="stuck", signal_on="submit", tab_close_fails=True, close_fails=True)
+        self.assertIn("do not read the page; ask the user to run playwright-cli close", out)
+        self.assertEqual(use["cleared"], "failed")
+
+    def test_a_signal_before_the_password_leaves_the_page_alone(self):
+        out, page, use = self.interrupt(signal_on="fill")   # while the username goes in
+        self.assertNotIn("fill-secret", self.f.commands())
+        self.assertFalse({"run-code", "tab-close", "close"} & set(self.f.commands()))
+        self.assertEqual(use["result"], "terminated")
+        self.assertNotIn("cleared", use)
+
+
 SIG = "c2lnbmF0dXJl-" + "Zm9v" * 6     # the answer's signature: never printed, never an argument
 REQUEST = {"challenge": "AQID-vv8", "rpId": "example.com", "timeout": 55000, "userVerification": "preferred",
            "allowCredentials": [{"id": "CQgH", "type": "public-key", "transports": ["hybrid", "internal"]}]}
@@ -668,6 +760,8 @@ class UseLog(unittest.TestCase):
         use = self.only_use()
         self.assertEqual((use["result"], use["reason"], use["asked"]), ("terminated", "ended by SIGTERM", "login"))
         self.assertNotIn("login", use)
+        self.assertNotIn("cleared", use)   # nothing was filled, so the page was left alone
+        self.assertFalse({"fill-secret", "run-code", "tab-close", "close"} & set(self.f.commands()))
 
 
 class Source(unittest.TestCase):

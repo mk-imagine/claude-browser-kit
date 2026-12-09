@@ -72,7 +72,9 @@ It prints the reason. Each message below is shortened to its first words.
 | `not a password field` | Take a snapshot and pass the password field's ref with `--password`. |
 | `refusing ... not https` | Stop and tell the user. Never sign in over `http`. |
 | `did not answer within`, `denied in KeePassXC`, or `dialog timed out` | KeePassXC's dialog went unanswered or was denied. Ask the user before trying again. |
-| `the tab was closed` | The site kept the password on the page or in its address, so the helper closed the tab. Open a new tab with `playwright-cli tab-new` and tell the user. |
+| `the tab was closed` | The password stayed on the page or in its address, or the helper stopped before the page dropped it, so the helper closed the tab. Open a new tab with `playwright-cli tab-new` and tell the user. |
+| `the browser was closed` | The tab would not close, so the helper closed the browser, which signed it out. Open it again with `playwright-cli open` and tell the user. |
+| `the browser could not be closed` | The password may still be on the page. Don't take a snapshot or read the page. Ask the user to run `playwright-cli close`. |
 | `no passkey request is waiting`, `stops waiting in under 5 seconds`, or `stopped waiting before KeePassXC answered` | Click the passkey button again, then run `--passkey` right away. |
 | `a domain other than its own`, or `refused the page's origin` (or `domain`) | Stop and tell the user. The page asked for another site's passkey. |
 | `predates passkey support` | Ask the user to run `playwright-cli-pull` if they haven't, then to start a new Claude Code session. |

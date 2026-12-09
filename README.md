@@ -76,6 +76,7 @@ To test a web app running on your computer, Claude opens its port to the browser
 - The helper refuses a page or a form target that isn't `https`.
 - It fills the password through `playwright-cli fill-secret`, which reads it from stdin, so it is on no command line.
 - Every line the helper prints is redacted. Afterward it waits for the page to drop the password, clears any password field that still holds it, clears the browser's network log (which keeps the login request's body), and deletes every file in the output folder that contains it. If the site put the password in the page's address, it closes the tab.
+- If the helper stops partway, after a timeout, an interruption or an error, it still takes the password off the page before it exits: it clears the password fields, or closes the tab, or as a last resort the browser.
 - It refuses to run in the `web-browser` agent's browser, which reads untrusted pages and must never be signed in.
 
 ## What it can't do

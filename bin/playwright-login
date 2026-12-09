@@ -62,6 +62,10 @@ The password never reaches Claude:
   password (clearing it from every password field if it stays, closing the tab
   as a last resort, or if the page put it in its address), clears the network
   log, and deletes every file in the output folder that contains it.
+- A run that stops between the fill and that point, for any reason, a signal
+  included, takes the password off the page before it exits: it clears the
+  password fields if that is enough, else closes the tab, else the browser. A
+  fill that was cut short may still land, so then it closes the tab at once.
 
 A passkey request reaches this helper because the browser image holds every
 page's passkey request for it (unhandled, such a request freezes the page in a
@@ -76,7 +80,8 @@ Every run appends one line of JSON to a use log, ~/.local/state/playwright-login
 uses.jsonl (under $XDG_STATE_HOME when set; mode 600): when, which mode, the
 Claude Code session and project, the page (without its query and fragment, which
 can carry tokens), what was asked for (KeePassXC, or the user in a dialog), which
-login it returned, what went into the page, where the page ended up, and the result or the reason it
+login it returned, what went into the page, where the page ended up, what the helper had to do to take the
+password off the page (cleared: fields, tab closed, browser closed, or failed), and the result or the reason it
 stopped. "ok" means the helper finished its steps, not that the site accepted
 the login: where the page ended up says that. Never a password or a passkey answer: the line is redacted like every
 other output. A run that cannot open the log does not start, and a run ended by
@@ -119,6 +124,7 @@ USES = STATE / "uses.jsonl"
 DIALOG_TIMEOUT = int(os.environ.get("PLAYWRIGHT_LOGIN_TIMEOUT", "300"))   # time to answer either dialog
 SETTLE = float(os.environ.get("PLAYWRIGHT_LOGIN_SETTLE", "10"))         # time for the page to drop the password
 PASSKEY_WAIT = float(os.environ.get("PLAYWRIGHT_LOGIN_PASSKEY_WAIT", "10"))   # time for the page to ask, once pressed
+CLEANUP_TIMEOUT = 30   # seconds for each browser command that takes the password off the page
 MAX_FRAME = 1 << 20
 
 # Keep identical to the second smoke step of dev-infra's build-playwright-kpxc.yml.
@@ -146,9 +152,14 @@ class Terminated(Exception):
     """A signal asked this run to end."""
 
 
-def on_signal(signum, frame):
+def quiet_signals():
+    """From here on, a signal cannot cut the run short: for cleanup that must finish."""
     for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
-        signal.signal(s, signal.SIG_IGN)   # only once, so the cleanup this unwinds into can finish
+        signal.signal(s, signal.SIG_IGN)
+
+
+def on_signal(signum, frame):
+    quiet_signals()   # only once, so the cleanup this unwinds into can finish
     raise Terminated(signal.Signals(signum).name)
 
 
@@ -424,8 +435,12 @@ def fetch_login(url, username, source):
 class Browser:
     """This session's browser, through the playwright-cli shim next to this script."""
 
-    def cli(self, *args, stdin=None, check=True):
-        p = subprocess.run([str(SHIM), *args], input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    def cli(self, *args, stdin=None, check=True, timeout=None):
+        try:
+            p = subprocess.run([str(SHIM), *args], input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               timeout=timeout)
+        except subprocess.TimeoutExpired:
+            p = subprocess.CompletedProcess([str(SHIM), *args], 124, b"", f"no answer in {timeout}s".encode())
         if check and p.returncode != 0:
             raise Stop(f"playwright-cli {args[0] if args[0] != '--raw' else args[1]} failed: "
                        + (p.stdout + p.stderr).decode(errors="replace").strip()[-300:])
@@ -496,11 +511,14 @@ def login(opts):
     say(f"login page {url}")
     user, secret = fetch_login(url, opts.username, source)
 
+    exposed = None   # "filling" once fill-secret starts, "filled" once it returns, None again once the page is clean
     try:
         if opts.user:
             b.cli("--raw", "fill", opts.user, user)
+        exposed = "filling"
         p = b.cli("fill-secret", opts.password, stdin=(secret + "\n").encode(), check=False)
-        if p.returncode != 0:
+        exposed = "filled"
+        if p.returncode != 0:   # it may still have filled the field
             raise Stop("filling the password failed: " + (p.stdout + p.stderr).decode(errors="replace")[-300:])
         RECORD["filled"] = "username and password" if opts.user else "password"
         p = submit(b, opts, field, opts.password)
@@ -508,7 +526,11 @@ def login(opts):
         if p.returncode != 0:   # a navigation can end the command early, so look at the page regardless
             say("the submit step reported: " + (p.stdout + p.stderr).decode(errors="replace").strip()[-200:])
         settle(b, secret)
+        exposed = None
     finally:
+        quiet_signals()
+        if exposed:
+            take_off_page(b, secret, fill_cut_short=exposed == "filling")
         cleanup(b, secret)
 
 
@@ -582,6 +604,55 @@ def settle(b, secret):
     if now["fields"]:
         say("a password field is still on the page: the login may have failed or need another step; "
             "take a snapshot to see")
+
+
+def page_check(b, secret):
+    """Where the browser's current page holds the password: "clean", "address", "page" (a field or its text), or
+    "unknown" when the browser could not be asked. Unknown is never taken as clean."""
+    href = b.cli("--raw", "eval", "location.href", check=False, timeout=CLEANUP_TIMEOUT)
+    if href.returncode != 0:
+        return "unknown"
+    if holds(href.stdout, secret):
+        return "address"
+    snap = b.cli("--raw", "snapshot", check=False, timeout=CLEANUP_TIMEOUT)
+    if snap.returncode != 0:
+        return "unknown"
+    return "page" if holds(snap.stdout, secret) else "clean"
+
+
+def close_page(b):
+    """Close the browser's current tab or, if that fails, the whole browser: "tab", "browser", or None."""
+    if b.cli("--raw", "tab-close", check=False, timeout=CLEANUP_TIMEOUT).returncode == 0:
+        return "tab"
+    if b.cli("--raw", "close", check=False, timeout=CLEANUP_TIMEOUT).returncode == 0:
+        return "browser"
+    return None
+
+
+def take_off_page(b, secret, fill_cut_short):
+    """For a run that stopped after the password went into the page and before the page was found clean: clear
+    the password fields if that is enough, else close the tab, else the browser."""
+    if not fill_cut_short:   # a fill cut short may land after any check, so close at once
+        state = page_check(b, secret)
+        if state == "clean":
+            return
+        if state == "page":
+            b.cli("--raw", "run-code", CLEAR, check=False, timeout=CLEANUP_TIMEOUT)
+            if page_check(b, secret) == "clean":
+                RECORD["cleared"] = "fields"
+                say("the run stopped with the password still on the page, so its password fields were cleared")
+                return
+    closed = close_page(b)
+    RECORD["cleared"] = f"{closed} closed" if closed else "failed"
+    if closed == "tab":
+        say("the run stopped before the password was off the page, so the tab was closed; "
+            "open a new one with playwright-cli tab-new")
+    elif closed == "browser":
+        say("the run stopped before the password was off the page, and the tab would not close, so the browser "
+            "was closed, which signed it out; open it again with playwright-cli open")
+    else:
+        say("the run stopped before the password was off the page, and the browser could not be closed: do not "
+            "read the page; ask the user to run playwright-cli close")
 
 
 def cleanup(b, secret):
