@@ -289,28 +289,29 @@ class Shim(unittest.TestCase):
         self.assertEqual([c[c.index("--name") + 1] for c in self.f.calls("run")], [self.name])
 
     def test_host_ports_are_set_in_the_proxy_before_the_command(self):
-        p = self.f.shim_run("open", "http://host.docker.internal:5173", env={"PW_HOST_PORTS": "5173 3000"})
+        p = self.f.shim_run("--pw-host-ports=5173,3000", "open", "http://host.docker.internal:5173")
         self.assertEqual(p.returncode, 0, p.stderr)
         execs = self.f.calls("exec")
         self.assertEqual(execs[0], ["exec", f"{self.name}-proxy", "pw-egress", "set-ports", "5173 3000"])
         self.assertIn("pw-exec", execs[1])
-        self.assertNotIn("PW_HOST_PORTS", json.loads(p.stdout)["env"])
+        # The option is the wrapper's: the CLI never sees it.
+        self.assertEqual(json.loads(p.stdout)["argv"], ["pw-exec", "open", "http://host.docker.internal:5173"])
 
     def test_empty_host_ports_close_them(self):
-        self.f.shim_run("open", env={"PW_HOST_PORTS": "5173"})
-        self.f.shim_run("open", env={"PW_HOST_PORTS": ""})
+        self.f.shim_run("--pw-host-ports=5173", "open")
+        self.f.shim_run("--pw-host-ports=", "open")
         self.assertEqual([c[-1] for c in self.set_ports_calls()], ["5173", ""])
 
     def test_unset_host_ports_leave_them_alone(self):
-        self.f.shim_run("open", env={"PW_HOST_PORTS": "5173"})
+        self.f.shim_run("--pw-host-ports=5173", "open")
         self.f.shim_run("snapshot")
         self.assertEqual(len(self.set_ports_calls()), 1)
 
     def test_bad_host_ports_are_refused_before_the_command(self):
         self.f.set("set_ports_fails")
-        p = self.f.shim_run("open", env={"PW_HOST_PORTS": "x"})
+        p = self.f.shim_run("--pw-host-ports=x", "open")
         self.assertEqual(p.returncode, 1)
-        self.assertIn("could not open PW_HOST_PORTS='x' on the host: ports must be numbers", p.stderr)
+        self.assertIn("could not open --pw-host-ports=x on the host: ports must be numbers", p.stderr)
         self.assertIn(DO_NOT_INSTALL, p.stderr)
         self.assertEqual(self.pw_exec_calls(), [])
 
@@ -351,7 +352,7 @@ class Shim(unittest.TestCase):
         self.assertTrue((self.f.state / "networks" / f"{b}-net").exists())
 
     def test_an_agent_gets_its_own_network_proxy_browser_and_output_directory(self):
-        p = self.f.shim_run("open", "https://example.com", env={"PW_AGENT": "ab12cd34"})
+        p = self.f.shim_run("--pw-agent=ab12cd34", "open", "https://example.com")
         self.assertEqual(p.returncode, 0, p.stderr)
         root, name = self.f.project, f"{self.name}-ab12cd34"
         out, main_out = f"{root}/.playwright-cli/{SID}-ab12cd34", f"{root}/.playwright-cli/{SID}"
@@ -373,23 +374,38 @@ class Shim(unittest.TestCase):
         self.assertTrue(all(name not in a for c in self.f.calls() for a in c), self.f.calls())
 
     def test_an_agents_running_containers_are_reused(self):
-        self.f.shim_run("open", env={"PW_AGENT": "ab12cd34"})
+        self.f.shim_run("--pw-agent=ab12cd34", "open")
         self.f.clear_calls()
-        p = self.f.shim_run("snapshot", env={"PW_AGENT": "ab12cd34"})
+        p = self.f.shim_run("--pw-agent=ab12cd34", "snapshot")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual([c[0] for c in self.f.calls()], ["info", "inspect", "exec"])
         self.assertEqual(json.loads(p.stdout)["container"], f"{self.name}-ab12cd34")
 
-    def test_an_empty_agent_is_the_session_itself(self):
-        p = self.f.shim_run("open", env={"PW_AGENT": ""})
+    def test_an_empty_agent_is_refused(self):
+        # Never the session's own browser, which may be signed in to a site.
+        self.assert_refused(self.f.shim_run("--pw-agent=", "open"), "--pw-agent= needs 1 to 8")
+        self.assertEqual(self.f.calls("run") + self.f.calls("exec"), [])
+
+    def test_the_old_variables_are_ignored(self):
+        # Set in front of the command they would run it sandboxed, without Docker; the shim no longer reads them.
+        p = self.f.shim_run("open", env={"PW_AGENT": "ab12cd34", "PW_HOST_PORTS": "22"})
+        self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(json.loads(p.stdout)["container"], self.name)
+        self.assertEqual(self.set_ports_calls(), [])
+
+    def test_only_leading_options_are_the_wrappers(self):
+        self.assert_refused(self.f.shim_run("--pw-agents=x", "open"), "unknown option --pw-agents=x")
+        p = self.f.shim_run("type", "--pw-agent=x")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = json.loads(p.stdout)
+        self.assertEqual((out["container"], out["argv"]), (self.name, ["pw-exec", "type", "--pw-agent=x"]))
 
     def test_bad_agent_names_are_refused(self):
         # Over 8 characters, the proxy's name would pass DNS's 63; "proxy" and "net" are the session's own.
         for agent in ("proxy", "net"):
-            self.assert_refused(self.f.shim_run("open", env={"PW_AGENT": agent}), "would name this session's own")
+            self.assert_refused(self.f.shim_run(f"--pw-agent={agent}", "open"), "would name this session's own")
         for agent in ("AB12", "a-b", "a_b", "a.b", "../x", "a b", "123456789"):
-            self.assert_refused(self.f.shim_run("open", env={"PW_AGENT": agent}), "1 to 8 lowercase letters")
+            self.assert_refused(self.f.shim_run(f"--pw-agent={agent}", "open"), "1 to 8 lowercase letters")
         self.assertEqual(self.f.calls("run") + self.f.calls("exec"), [])
 
     def test_the_guards_command_for_the_web_browser_agent_runs_in_its_own_container(self):
@@ -399,6 +415,8 @@ class Shim(unittest.TestCase):
         g = subprocess.run([str(GUARD)], input=json.dumps(hook_input), stdout=subprocess.PIPE,
                            universal_newlines=True, check=True)
         command = json.loads(g.stdout)["hookSpecificOutput"]["updatedInput"]["command"]
+        # The sandbox exclusion for playwright-cli matches only a call that starts with it.
+        self.assertEqual(command.split(" ", 1)[0], "playwright-cli")
         env = dict(self.f.env, PATH=f"{self.f.shim.parent}:{self.f.env['PATH']}")
         p = subprocess.run(["sh", "-c", command], cwd=str(self.f.project), env=env,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)

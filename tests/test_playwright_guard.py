@@ -18,6 +18,7 @@ GUARD = REPO / "hooks/playwright-guard"
 AGENT = REPO / "agents/web-browser.md"
 AGENT_ID = "aa26e492f0c1d2e3"
 NAME = "web-aa26e492"
+PREFIX = ["playwright-cli", "--pw-agent=aa26e492", f"-s={NAME}"]
 
 
 def run(data):
@@ -45,11 +46,15 @@ class Agent(unittest.TestCase):
         self.assertIsNotNone(out, f"no decision for {cmd!r}")
         self.assertEqual(out["permissionDecision"], "allow", out)
         self.assertEqual(out["updatedInput"]["description"], "test", "other tool_input fields must be kept")
-        # Every allowed command runs in the agent's own container (PW_AGENT), with the browser named to match.
-        env, rest = out["updatedInput"]["command"].split(" ", 1)
-        self.assertRegex(env, r"^PW_AGENT=[a-z0-9]{1,8}$")
-        self.assertEqual(shlex.split(rest)[:2], ["playwright-cli", f"-s=web-{env[len('PW_AGENT='):]}"])
-        return rest
+        # Every allowed command runs in the agent's own container (--pw-agent), with the browser named to match. It
+        # starts with playwright-cli, with no VAR= prefix, so the user's sandbox exclusion for it applies and the
+        # shim can reach Docker.
+        command = out["updatedInput"]["command"]
+        argv = shlex.split(command)
+        self.assertEqual(argv[0], "playwright-cli", command)
+        self.assertRegex(argv[1], r"^--pw-agent=[a-z0-9]{1,8}$")
+        self.assertEqual(argv[2], f"-s=web-{argv[1][len('--pw-agent='):]}")
+        return command
 
     def test_the_agent_from_a_plugin_is_guarded_the_same(self):
         # A plugin's agent reaches hooks as <plugin>:web-browser, whatever the plugin is named.
@@ -80,13 +85,13 @@ class Agent(unittest.TestCase):
         }
         for cmd, rest in cases.items():
             with self.subTest(cmd=cmd):
-                self.assertEqual(shlex.split(self.allowed(cmd)), ["playwright-cli", f"-s={NAME}"] + rest)
+                self.assertEqual(shlex.split(self.allowed(cmd)), PREFIX + rest)
 
     def test_the_browser_name_is_replaced_not_chosen_by_the_agent(self):
         for cmd in ("playwright-cli -s=default close", "playwright-cli close -s=other",
                     "playwright-cli -s=a -s=b close"):
             with self.subTest(cmd=cmd):
-                self.assertEqual(shlex.split(self.allowed(cmd)), ["playwright-cli", f"-s={NAME}", "close"])
+                self.assertEqual(shlex.split(self.allowed(cmd)), PREFIX + ["close"])
         for cmd in ("playwright-cli -s default close", "playwright-cli -sdefault close",
                     "playwright-cli --session=default close", "playwright-cli --session default close"):
             with self.subTest(cmd=cmd):
@@ -94,23 +99,23 @@ class Agent(unittest.TestCase):
 
     def test_arguments_after_double_dash_are_kept(self):
         self.assertEqual(shlex.split(self.allowed("playwright-cli type -- -s=literal")),
-                         ["playwright-cli", f"-s={NAME}", "type", "--", "-s=literal"])
+                         PREFIX + ["type", "--", "-s=literal"])
 
     def test_glob_and_tilde_reach_the_cli_literally(self):
         # Rebuilt with shlex.join, so the shell cannot expand them into names of files on this computer.
         command = self.allowed("playwright-cli type * ~/x")
-        self.assertEqual(shlex.split(command)[2:], ["type", "*", "~/x"])
+        self.assertEqual(shlex.split(command)[3:], ["type", "*", "~/x"])
         self.assertIn("'*'", command)
 
     def test_every_command_runs_in_the_agents_own_container(self):
         code, out, err = run(bash("playwright-cli open 'https://example.com'"))
         self.assertEqual(out["updatedInput"]["command"],
-                         f"PW_AGENT=aa26e492 playwright-cli -s={NAME} open https://example.com")
+                         f"playwright-cli --pw-agent=aa26e492 -s={NAME} open https://example.com")
 
     def test_the_container_name_is_lowercase_letters_and_digits(self):
-        # The shim takes only those, at most 8 of them, for PW_AGENT.
-        self.assertEqual(shlex.split(self.allowed("playwright-cli list", agent_id="AB-12;cd"))[1], "-s=web-ab12cd")
-        self.assertEqual(shlex.split(self.allowed("playwright-cli list", agent_id="-;$", session_id=""))[1],
+        # The shim takes only those, at most 8 of them, for --pw-agent.
+        self.assertEqual(shlex.split(self.allowed("playwright-cli list", agent_id="AB-12;cd"))[2], "-s=web-ab12cd")
+        self.assertEqual(shlex.split(self.allowed("playwright-cli list", agent_id="-;$", session_id=""))[2],
                          "-s=web-agent")
 
     def test_the_agent_cannot_choose_its_container(self):
@@ -119,6 +124,11 @@ class Agent(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 code, out, err = run(bash(cmd))
                 self.assertEqual(out["permissionDecision"], "deny", out)
+        # Nor pass the shim's own options, which would pick its container or open a host port.
+        for cmd in ("playwright-cli --pw-agent=0 list", "playwright-cli --pw-host-ports=22 list",
+                    "playwright-cli list --pw-agent=0", "playwright-cli --pw-whatever list"):
+            with self.subTest(cmd=cmd):
+                self.denied(cmd, "leave out --pw- options")
 
     def test_the_name_comes_from_the_agent_id_or_the_session(self):
         self.assertIn("-s=web-0f1e2d3c", self.allowed("playwright-cli list", agent_id=None))
@@ -174,22 +184,20 @@ class HostPorts(unittest.TestCase):
         self.assertEqual(code, 0, err)
         return out and out["permissionDecision"]
 
-    def test_auto_mode_asks_before_a_host_port_opens(self):
-        for cmd in ("PW_HOST_PORTS=5173 playwright-cli open http://host.docker.internal:5173",
-                    "export PW_HOST_PORTS=22; playwright-cli list",
-                    "env PW_HOST_PORTS=22 playwright-cli list",
-                    "PW_HOST_PORTS= playwright-cli list",
-                    "docker exec pw-x-proxy pw-egress set-ports 22"):
-            with self.subTest(cmd=cmd):
-                self.assertEqual(self.decision(cmd), "ask")
+    def test_every_mode_asks_before_a_host_port_opens(self):
+        # An allow rule for playwright-cli covers the option, and the auto-mode classifier would approve it.
+        for mode in ("default", "auto", "acceptEdits", "bypassPermissions", "dontAsk", "plan"):
+            for cmd in ("playwright-cli --pw-host-ports=5173 open http://host.docker.internal:5173",
+                        "playwright-cli --pw-host-ports=5173,3000 snapshot",
+                        "playwright-cli --pw-host-ports= list",
+                        "docker exec pw-x-proxy pw-egress set-ports 22"):
+                with self.subTest(mode=mode, cmd=cmd):
+                    self.assertEqual(self.decision(cmd, mode=mode), "ask")
 
-    def test_other_modes_keep_claude_codes_own_rules(self):
-        for mode in ("default", "acceptEdits", "bypassPermissions", "dontAsk", "plan"):
-            with self.subTest(mode=mode):
-                self.assertIsNone(self.decision("PW_HOST_PORTS=22 playwright-cli list", mode=mode))
-
-    def test_commands_that_only_mention_the_variable_are_left_alone(self):
-        for cmd in ("grep -rn PW_HOST_PORTS .", "playwright-cli open https://example.com", "ls"):
+    def test_commands_that_only_mention_the_option_are_left_alone(self):
+        # The shim ignores the old PW_HOST_PORTS variable, so a command that sets it opens nothing.
+        for cmd in ("grep -rn -- --pw-host-ports .", "playwright-cli open https://example.com", "ls",
+                    "PW_HOST_PORTS=22 playwright-cli list"):
             with self.subTest(cmd=cmd):
                 self.assertIsNone(self.decision(cmd))
 

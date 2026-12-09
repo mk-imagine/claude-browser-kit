@@ -17,18 +17,23 @@
 #                 the shared pw-egress network; it refuses the host and every local
 #                 network
 #
-# PW_AGENT=<id> on a call gives it a separate browser, proxy, network and output
+# Two options of this wrapper come first, before the CLI's own, and the CLI
+# never sees them. They are options rather than VAR=value prefixes so that every
+# call starts with playwright-cli: Claude Code's sandbox exclusion for it
+# matches only such calls, and a prefixed call runs sandboxed, without Docker.
+#
+# --pw-agent=<id> gives the call a separate browser, proxy, network and output
 # directory, named as above with -<id> after the hash (1 to 8 lowercase letters
-# or digits). The playwright-guard hook sets it on every call of the web-browser
+# or digits). The playwright-guard hook adds it to every call of the web-browser
 # agent, so pages that agent reads never share a browser, its cookies or its
 # files with the session's own browser, which may be signed in to a site. The
 # SessionEnd hook removes them with the session's; the idle watchdog stops an
 # agent's browser like any other.
 #
-# PW_HOST_PORTS="5173 3000" on a call lets this session's browser reach those
-# ports on the host, as http://host.docker.internal:<port>, from that call on.
-# PW_HOST_PORTS= closes them; leaving it unset keeps what is open. Claude Code's
-# Bash(playwright-cli:*) rule does not cover that prefix, so the user is asked.
+# --pw-host-ports=5173,3000 lets this session's browser reach those ports on the
+# host, as http://host.docker.internal:<port>, from that call on.
+# --pw-host-ports= closes them; leaving the option out keeps what is open. The
+# playwright-guard hook has Claude Code ask the user before any call with it.
 #
 # The SessionEnd hook (../hooks/playwright-session-end) removes the
 # session's containers and network. If it never runs, the browser's idle
@@ -71,11 +76,21 @@ hash=$(printf %s "$root" | shasum -a 256 | cut -c1-8)
 # names with -<agent> added. At most 8 characters keep the proxy's name, which
 # the browser resolves as a hostname, within DNS's 63 (54 + 1 + 8), and "proxy"
 # or "net" would be this session's own proxy or network.
-agent=${PW_AGENT:-}
+agent='' ports='' ports_given=''
+while [ $# -gt 0 ]; do
+  case $1 in
+    --pw-agent=*) agent=${1#--pw-agent=}
+      [ -n "$agent" ] || die "--pw-agent= needs 1 to 8 lowercase letters or digits." ;;
+    --pw-host-ports=*) ports=${1#--pw-host-ports=}; ports_given=1 ;;
+    --pw-*) die "unknown option $1: this wrapper takes only --pw-agent=<id> and --pw-host-ports=<ports>, before the CLI's own." ;;
+    *) break ;;
+  esac
+  shift
+done
 case $agent in
   '') ;;
-  proxy|net) die "PW_AGENT cannot be '$agent', which would name this session's own $agent." ;;
-  *[!a-z0-9]*|?????????*) die "PW_AGENT must be 1 to 8 lowercase letters or digits, not '$agent'." ;;
+  proxy|net) die "--pw-agent cannot be '$agent', which would name this session's own $agent." ;;
+  *[!a-z0-9]*|?????????*) die "--pw-agent must be 1 to 8 lowercase letters or digits, not '$agent'." ;;
 esac
 name="pw-$sid-$hash${agent:+-$agent}"
 proxy="$name-proxy"
@@ -187,9 +202,9 @@ if [ "$(docker inspect -f '{{.State.Running}}' "$proxy" "$name" 2>/dev/null || t
     --pull never "$image"
 fi
 
-if [ -n "${PW_HOST_PORTS+set}" ]; then
-  err=$(docker exec "$proxy" pw-egress set-ports "$PW_HOST_PORTS" 2>&1 >/dev/null) \
-    || die "could not open PW_HOST_PORTS='$PW_HOST_PORTS' on the host: ${err#pw-egress: }"
+if [ -n "$ports_given" ]; then
+  err=$(docker exec "$proxy" pw-egress set-ports "$(printf %s "$ports" | tr , ' ')" 2>&1 >/dev/null) \
+    || die "could not open --pw-host-ports=$ports on the host: ${err#pw-egress: }"
 fi
 
 # -e NAME with no value passes NAME through only when it is set here.

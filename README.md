@@ -65,6 +65,8 @@ Ask for something behind a sign-in, for example "sign in to canvas.example.edu a
 
 When the task is done, Claude signs out or runs `playwright-cli close`, which drops the browser's cookies. The session's containers and network are removed when the Claude Code session ends.
 
+To test a web app running on your computer, Claude opens its port to the browser for the session with `playwright-cli --pw-host-ports=5173 open http://host.docker.internal:5173`. Claude Code asks you before any command that opens a port.
+
 `playwright-login --status` reports the password source and whether it is ready. Every run of the helper appends a line to `~/.local/state/playwright-login/uses.jsonl`: when, which site, what was asked for, and the result. The line never contains a password.
 
 ## How the password stays out of the conversation

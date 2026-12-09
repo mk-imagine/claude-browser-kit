@@ -82,9 +82,9 @@ the login: where the page ended up says that. Never a password or a passkey answ
 other output. A run that cannot open the log does not start, and a run ended by
 a signal is logged as terminated, after its cleanup.
 
-It refuses to run with PW_AGENT set: that is the playwright-guard hook's mark
-of a browser the web-browser agent drives, which reads untrusted pages and
-must never be signed in.
+It never reaches a browser the web-browser agent drives, which reads untrusted
+pages and must never be signed in: each runs in a container of its own, which
+only `playwright-cli --pw-agent=<id>` addresses, and the helper never passes it.
 
 Stdlib only, host Python 3.9, docker, and KeePassXC with browser integration on
 or, for the dialog, macOS.
@@ -714,8 +714,7 @@ def main(argv=None):
                         else "passkey" if opts.passkey
                         else "username" if opts.username_only else "login"),
                   result=None, session=os.environ.get("CLAUDE_CODE_SESSION_ID") or None, project=str(project_root()),
-                  **({"browser": opts.session} if opts.session else {}),
-                  **({"agent": os.environ["PW_AGENT"]} if os.environ.get("PW_AGENT") else {}))
+                  **({"browser": opts.session} if opts.session else {}))
     try:
         log = open_log()
     except Stop as e:
@@ -725,9 +724,6 @@ def main(argv=None):
         signal.signal(s, on_signal)
     code = 1
     try:
-        if os.environ.get("PW_AGENT"):
-            raise Stop("refusing: PW_AGENT is set, so this is a web-browser agent's browser, which reads untrusted "
-                       "pages and must never be signed in. Sign in only in this session's own browser.")
         if opts.session:
             os.environ["PLAYWRIGHT_CLI_SESSION"] = opts.session
         if opts.source:

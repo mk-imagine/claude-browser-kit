@@ -79,7 +79,6 @@ It prints the reason. Each message below is shortened to its first words.
 | `relay is not at`, or `closed the connection` | KeePassXC isn't running, or its browser integration is off. Ask the user. |
 | `cannot write the use log` | Ask the user to fix the file or its folder. The helper won't run without its log. |
 | `playwright-cli-pull` (the images are missing or not pinned) | Ask the user to run `playwright-cli-pull`. |
-| `PW_AGENT is set` | This is a `web-browser` agent's browser. Sign in from the main conversation instead. |
 | The site's own page says it could not sign you in, asks you to try another device, or reports unusual activity | The site refuses automated browsers. Tell the user. Don't retry, and don't try to disguise the browser to get past it. |
 | Anything else | Tell the user what it said, and don't retry on your own. |
 

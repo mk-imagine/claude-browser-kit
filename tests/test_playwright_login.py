@@ -231,7 +231,6 @@ class Fake:
                    XDG_CONFIG_HOME=str(self.config), XDG_STATE_HOME=str(self.state_home), CLAUDE_CODE_SESSION_ID=SID,
                    PLAYWRIGHT_LOGIN_SETTLE="2", PLAYWRIGHT_LOGIN_TIMEOUT="30", PLAYWRIGHT_LOGIN_PASSKEY_WAIT="1")
         env.pop("PLAYWRIGHT_CLI_SESSION", None)
-        env.pop("PW_AGENT", None)
         env.update(extra or {})
         return env
 
@@ -383,15 +382,13 @@ class Login(unittest.TestCase):
                 self.assertEqual(self.f.kpxc_runs(), [])
                 self.assertNotIn("fill-secret", self.f.commands())
 
-    def test_a_web_browser_agents_browser_is_never_signed_in(self):
-        # The playwright-guard hook sets PW_AGENT on every command of the web-browser agent, which reads untrusted pages.
-        for args in ((), ("--connect",), ("--status",), ("--passkey",)):
-            with self.subTest(args=args):
-                rc, out = self.f.run(*args, env={"PW_AGENT": "ab12cd34"})
-                self.assertEqual(rc, 1)
-                self.assertIn("PW_AGENT is set", out)
-                self.assertEqual(self.f.kpxc_runs(), [])
-                self.assertEqual(self.f.cli_calls(), [])
+    def test_a_web_browser_agents_browser_is_never_reached(self):
+        # An agent's browser runs in a container only playwright-cli --pw-agent addresses, which reads untrusted pages.
+        rc, out = self.f.run("--user", "e4", "--password", "e6")
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(self.f.cli_calls())
+        for call in self.f.cli_calls():
+            self.assertFalse(any(a.startswith("--pw-") for a in call["args"]), call)
 
     def test_keepassxc_refusal_is_reported(self):
         self.f.client(error="KeePassXC did not accept the connection: select the database it was made in")
@@ -644,13 +641,6 @@ class UseLog(unittest.TestCase):
         text = self.f.log_file().read_text()
         for v in (SIG, *(v for v in ANSWER["response"].values() if isinstance(v, str))):
             self.assertNotIn(v, text)
-
-    def test_a_web_browser_agents_attempt_is_logged(self):
-        rc, out = self.f.run(env={"PW_AGENT": "ab12cd34"})
-        self.assertEqual(rc, 1, out)
-        use = self.only_use()
-        self.assertEqual((use["result"], use["agent"]), ("stopped", "ab12cd34"))
-        self.assertIn("PW_AGENT is set", use["reason"])
 
     def test_the_log_is_private(self):
         self.f.run("--status")
