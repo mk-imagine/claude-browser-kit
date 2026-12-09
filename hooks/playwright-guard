@@ -1,0 +1,15 @@
+#!/bin/sh
+# Claude Code PreToolUse hook for Bash, registered in hooks.json next to this file. It confines the web-browser agent to plain playwright-cli commands in its own container, and in auto mode
+# makes Claude Code ask before any command opens a host port to the browser. playwright-guard.py decides; see there.
+#
+# Runs on every Bash call, so most return here, before Python starts: the guard can only act on input that
+# mentions the agent or a host-port opt-in. If the guard itself fails, the call is blocked (exit 2), never let
+# through unguarded.
+input=$(cat)
+case $input in
+    *web-browser*|*PW_HOST_PORTS*|*set-ports*) ;;
+    *) exit 0 ;;
+esac
+printf '%s' "$input" | /usr/bin/python3 -I "$(dirname "$0")/playwright-guard.py" && exit 0
+echo "playwright-guard failed, so this command was blocked. Report this to the user." >&2
+exit 2

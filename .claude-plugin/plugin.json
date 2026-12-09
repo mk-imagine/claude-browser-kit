@@ -1,0 +1,9 @@
+{
+  "name": "browser-kit",
+  "version": "0.1.0",
+  "description": "A headless browser for Claude Code that runs in Docker containers per session, a web-browser agent that reads untrusted pages in a browser of its own, and site sign-in that keeps passwords out of the conversation: from KeePassXC, or typed by you into a macOS dialog.",
+  "author": { "name": "mk-imagine" },
+  "homepage": "https://github.com/mk-imagine/claude-browser-kit",
+  "repository": "https://github.com/mk-imagine/claude-browser-kit",
+  "keywords": ["playwright", "browser", "docker", "sign-in", "keepassxc"]
+}

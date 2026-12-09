@@ -1,0 +1,28 @@
+#!/bin/sh
+# Claude Code SessionEnd hook: removes what the playwright-cli shim started for
+# the ending session: its browser and proxy containers, then its internal
+# network. Fires on exit, /clear (which starts a new session ID) and a closed
+# terminal, but not on kill -9; then the browser's idle watchdog stops it, its
+# proxy follows, and a later start prunes the network.
+#
+# Registered in hooks.json, next to this file, with a timeout above the 1.5 s default.
+#
+# It must never fail or block the session from ending: every outcome exits 0.
+
+# /usr/bin/jq ships with macOS; a jq elsewhere on PATH is a fallback.
+jq=/usr/bin/jq
+[ -x "$jq" ] || jq=jq
+
+sid=$("$jq" -r '.session_id // empty' 2>/dev/null) || exit 0
+case $sid in ''|*[!A-Za-z0-9_-]*) exit 0 ;; esac    # the shim's own rule
+filter="label=dev.mk-imagine.pw.session=$sid"
+
+# rm -f returns once the containers are gone, so the network is free to remove.
+ids=$(docker ps -aq --filter "$filter" </dev/null 2>/dev/null) || exit 0
+# shellcheck disable=SC2086 # one argument per container ID
+[ -z "$ids" ] || docker rm -f $ids </dev/null >/dev/null 2>&1
+
+nets=$(docker network ls -q --filter "$filter" </dev/null 2>/dev/null) || exit 0
+# shellcheck disable=SC2086 # one argument per network ID
+[ -z "$nets" ] || docker network rm $nets </dev/null >/dev/null 2>&1
+exit 0

@@ -1,0 +1,26 @@
+#!/bin/sh
+# playwright-cli-pull: pull the images pinned in ../playwright-cli/image.lock, the only images the playwright-cli
+# shim and playwright-login run: the browser, the egress proxy that is its only way to the network, and the
+# KeePassXC client. Run it once after installing the plugin, and again after each update that changes the pins.
+#
+# Each image is pulled by its digest, so Docker checks that what arrives is exactly what was pinned; nothing is
+# pulled by tag. Choosing new pins is the maintainer's job (tools/playwright-cli-sync), not this script's.
+set -eu
+
+here=$(cd "$(dirname "$0")" && pwd -P)
+lock="$here/../playwright-cli/image.lock"
+[ -f "$lock" ] || { echo "playwright-cli-pull: no pinned images at $lock" >&2; exit 1; }
+refs=$(grep -E '^(browser|proxy|kpxc)=[^[:space:]]+@sha256:[0-9a-f]{64}$' "$lock" | cut -d= -f2-)
+[ "$(printf '%s\n' "$refs" | grep -c .)" -eq 3 ] \
+  || { echo "playwright-cli-pull: $lock does not pin all three images (browser=, proxy=, kpxc= with digests)" >&2; exit 1; }
+command -v docker >/dev/null 2>&1 || { echo "playwright-cli-pull: docker is not on PATH; is Docker installed?" >&2; exit 1; }
+
+for ref in $refs; do
+  if docker image inspect "$ref" >/dev/null 2>&1; then
+    echo "already here: $ref"
+  else
+    echo "pulling $ref"
+    docker pull -q "$ref" >/dev/null
+  fi
+done
+echo "playwright-cli-pull: all three pinned images are on this computer"

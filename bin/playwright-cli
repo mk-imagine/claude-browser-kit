@@ -1,0 +1,196 @@
+#!/bin/sh
+# playwright-cli — runs each Playwright CLI command in this Claude Code
+# session's own Docker container, starting what it needs on first use.
+#
+# Nothing of Playwright is installed on the host. Both images come from the
+# dev-infra repository and are pinned by digest in ../playwright-cli/image.lock
+# (written by tools/playwright-cli-sync, pulled by playwright-cli-pull). Per
+# Claude Code session and project root:
+#
+#   name          pw-<session id>-<first 8 hex of sha256(root)>
+#   root          git toplevel of $PWD, else $PWD
+#   <name>-net    an --internal Docker network: no route anywhere, the host included
+#   <name>        the browser (playwright-cli), on <name>-net only; mounts
+#                 <root>/.playwright-cli/<session id>/ at the same path, its working
+#                 and output directory, so printed paths open on the host
+#   <name>-proxy  the browser's only way out (playwright-egress), on <name>-net and
+#                 the shared pw-egress network; it refuses the host and every local
+#                 network
+#
+# PW_AGENT=<id> on a call gives it a separate browser, proxy, network and output
+# directory, named as above with -<id> after the hash (1 to 8 lowercase letters
+# or digits). The playwright-guard hook sets it on every call of the web-browser
+# agent, so pages that agent reads never share a browser, its cookies or its
+# files with the session's own browser, which may be signed in to a site. The
+# SessionEnd hook removes them with the session's; the idle watchdog stops an
+# agent's browser like any other.
+#
+# PW_HOST_PORTS="5173 3000" on a call lets this session's browser reach those
+# ports on the host, as http://host.docker.internal:<port>, from that call on.
+# PW_HOST_PORTS= closes them; leaving it unset keeps what is open. Claude Code's
+# Bash(playwright-cli:*) rule does not cover that prefix, so the user is asked.
+#
+# The SessionEnd hook (../hooks/playwright-session-end) removes the
+# session's containers and network. If it never runs, the browser's idle
+# watchdog exits after PW_IDLE_TIMEOUT seconds (default 7200), the proxy exits
+# once its browser is gone, and a later start in another session prunes the
+# network.
+#
+# Keep the container flags below identical to the "Smoke test under the shim's
+# container flags" steps of dev-infra's build-playwright-cli.yml and
+# build-playwright-egress.yml, which test the images under them.
+set -eu
+
+die() {
+  printf 'playwright-cli: %s\nDo not install Playwright or a browser on the host; report this to the user.\n' "$*" >&2
+  exit 1
+}
+
+here=$(cd "$(dirname "$0")" && pwd -P)
+lock="$here/../playwright-cli/image.lock"
+[ -f "$lock" ] || die "no pinned images at $lock. Ask the user to run playwright-cli-pull."
+pinned() { sed -n "s/^$1=//p" "$lock" | grep -m1 '@sha256:' || true; }
+image=$(pinned browser)
+proxy_image=$(pinned proxy)
+[ -n "$image" ] && [ -n "$proxy_image" ] \
+  || die "$lock does not pin both images (browser= and proxy= lines with digests). Ask the user to run playwright-cli-pull."
+
+sid=${CLAUDE_CODE_SESSION_ID:-}
+[ -n "$sid" ] || die "CLAUDE_CODE_SESSION_ID is not set, so there is no Claude Code session to attach a browser to."
+# Claude Code session IDs are UUIDs. No dots, so the ID can never be "." or ".."
+# and turn the mounted output directory into the project or all sessions' output.
+case $sid in *[!A-Za-z0-9_-]*) die "unexpected characters in CLAUDE_CODE_SESSION_ID: $sid" ;; esac
+
+root=$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null || pwd -P)
+if [ "$root" = / ] || [ "$root" = "$HOME" ]; then
+  die "refusing to use $root as the project root; run from inside a project directory."
+fi
+case $root in *:*) die "the project path contains ':', which docker -v cannot mount: $root" ;; esac
+hash=$(printf %s "$root" | shasum -a 256 | cut -c1-8)
+# An agent's own browser, proxy, network and output directory: the session's
+# names with -<agent> added. At most 8 characters keep the proxy's name, which
+# the browser resolves as a hostname, within DNS's 63 (54 + 1 + 8), and "proxy"
+# or "net" would be this session's own proxy or network.
+agent=${PW_AGENT:-}
+case $agent in
+  '') ;;
+  proxy|net) die "PW_AGENT cannot be '$agent', which would name this session's own $agent." ;;
+  *[!a-z0-9]*|?????????*) die "PW_AGENT must be 1 to 8 lowercase letters or digits, not '$agent'." ;;
+esac
+name="pw-$sid-$hash${agent:+-$agent}"
+proxy="$name-proxy"
+net="$name-net"
+egress=pw-egress
+outdir="$root/.playwright-cli/$sid${agent:+-$agent}"
+label=dev.mk-imagine.pw
+
+running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null || true)" = true ]; }
+
+# Seconds since the epoch for an RFC 3339 UTC time such as Docker's .Created,
+# with BSD date (macOS) or GNU date. Prints nothing if neither parses it.
+epoch_of() {
+  t=${1%%.*}; t=${t%Z}
+  date -j -u -f '%Y-%m-%dT%H:%M:%S' "$t" +%s 2>/dev/null || date -u -d "${t}Z" +%s 2>/dev/null || true
+}
+
+check_image() { # check_image REF WHAT
+  docker image inspect "$1" >/dev/null 2>&1 \
+    || die "the pinned $2 image is not on this computer: $1. Ask the user to run playwright-cli-pull."
+  built=$(epoch_of "$(docker image inspect -f '{{.Created}}' "$1" 2>/dev/null || true)")
+  if [ -n "$built" ]; then
+    age=$(( ($(date +%s) - built) / 86400 ))
+    [ "$age" -le 30 ] || printf 'playwright-cli: warning: the %s image is %s days old; ask the user to update the plugin, then run playwright-cli-pull.\n' "$2" "$age" >&2
+  fi
+}
+
+# The proxies' shared way out. Only if container-to-container traffic is off on
+# it: one session's proxy must not be able to reach another's.
+ensure_egress_net() {
+  docker network inspect "$egress" >/dev/null 2>&1 \
+    || docker network create -o com.docker.network.bridge.enable_icc=false --label "$label.role=egress" "$egress" >/dev/null 2>&1 \
+    || docker network inspect "$egress" >/dev/null 2>&1 \
+    || die "could not create the $egress Docker network."
+  icc=$(docker network inspect -f '{{index .Options "com.docker.network.bridge.enable_icc"}}' "$egress" 2>/dev/null || true)
+  [ "$icc" = false ] \
+    || die "the $egress Docker network lets containers reach each other (enable_icc is '$icc', not 'false'). Ask the user to remove it with: docker network rm $egress"
+}
+
+# The session's network. It must be internal: on any other network the browser
+# would have a route around its proxy.
+ensure_session_net() {
+  docker network inspect "$net" >/dev/null 2>&1 \
+    || docker network create --internal --label "$label.session=$sid" --label "$label.root=$root" \
+         --label "$label.role=net" "$net" >/dev/null 2>&1 \
+    || docker network inspect "$net" >/dev/null 2>&1 \
+    || die "could not create the $net Docker network."
+  [ "$(docker network inspect -f '{{.Internal}}' "$net" 2>/dev/null || true)" = true ] \
+    || die "the $net Docker network is not internal, so the browser could bypass its proxy. Ask the user to remove it with: docker network rm $net"
+}
+
+# start NAME WHAT DOCKER-RUN-ARGS...: start a container unless it is running. A
+# parallel first call can win the name, and a container that just stopped
+# holds its name until --rm removes it: on failure, wait for one of those to
+# settle and try again.
+start() {
+  cname=$1 what=$2; shift 2
+  err=
+  for attempt in 1 2 3 4 5; do
+    running "$cname" && return 0
+    ensure_session_net
+    if err=$(docker run -d --rm --init --name "$cname" \
+        --label "$label.session=$sid" --label "$label.root=$root" "$@" 2>&1 >/dev/null); then
+      return 0
+    fi
+    [ "$attempt" = 5 ] || sleep 1
+  done
+  running "$cname" || die "could not start the $what container: $err"
+}
+
+docker info >/dev/null 2>&1 \
+  || die "Docker is not running or not reachable, so the browser container cannot start. Ask the user to start Docker."
+
+# One inspect for both on the common path: two lines of "true" when both run.
+if [ "$(docker inspect -f '{{.State.Running}}' "$proxy" "$name" 2>/dev/null || true)" != "$(printf 'true\ntrue')" ]; then
+  check_image "$image" browser
+  check_image "$proxy_image" proxy
+  ensure_egress_net
+  # Networks of sessions whose containers are all gone (the hook never ran).
+  # Never this session's: a parallel call may be about to use it.
+  docker network prune -f --filter "label=$label.role=net" --filter "label!=$label.session=$sid" \
+    --filter until=1h >/dev/null 2>&1 || true
+  mkdir -p "$outdir"
+
+  start "$proxy" proxy --label "$label.role=proxy" \
+    --network "$net" --network "$egress" \
+    --cap-drop=ALL --security-opt no-new-privileges \
+    --read-only \
+    --tmpfs /tmp:rw,nosuid,nodev,size=64m \
+    --memory 256m --pids-limit 256 \
+    -e "PW_BROWSER_HOST=$name" \
+    --pull never "$proxy_image"
+
+  # SETUID and SETGID let the image's entrypoint step down from root to
+  # devuser; root then has none left. Under rootless Docker the image stays
+  # root, which is the user running this shim, so the files it writes to
+  # $outdir are that user's. Its home is mode 1777 so either user can write it.
+  start "$name" browser --label "$label.role=browser" \
+    --network "$net" \
+    --cap-drop=ALL --cap-add=SETUID --cap-add=SETGID --security-opt no-new-privileges \
+    --read-only \
+    --tmpfs /tmp:rw,nosuid,nodev,size=1g \
+    --tmpfs /home/devuser:rw,nosuid,nodev,mode=1777,size=512m \
+    --memory 4g --pids-limit 2048 \
+    -v "$outdir:$outdir" \
+    -e "PLAYWRIGHT_MCP_OUTPUT_DIR=$outdir" \
+    -e "PLAYWRIGHT_MCP_PROXY_SERVER=http://$proxy:3128" \
+    -e PW_IDLE_TIMEOUT -e PW_IDLE_INTERVAL \
+    --pull never "$image"
+fi
+
+if [ -n "${PW_HOST_PORTS+set}" ]; then
+  err=$(docker exec "$proxy" pw-egress set-ports "$PW_HOST_PORTS" 2>&1 >/dev/null) \
+    || die "could not open PW_HOST_PORTS='$PW_HOST_PORTS' on the host: ${err#pw-egress: }"
+fi
+
+# -e NAME with no value passes NAME through only when it is set here.
+exec docker exec -i -w "$outdir" -e PLAYWRIGHT_CLI_SESSION "$name" pw-exec "$@"

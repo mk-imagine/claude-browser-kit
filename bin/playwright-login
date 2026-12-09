@@ -1,0 +1,763 @@
+#!/usr/bin/env python3
+"""playwright-login: sign this session's playwright-cli browser in, with a login from KeePassXC or a password
+the user types into a dialog.
+
+    playwright-login --source keepassxc|dialog
+        Once: where passwords come from. keepassxc: the login KeePassXC holds
+        for the page (then run --connect). dialog: the user types the password
+        into a macOS dialog that names the site; the username comes from --as.
+        Saved in ~/.config/playwright-login/settings.json. With no setting, a
+        helper already connected to KeePassXC uses it; otherwise it stops and
+        asks for a choice.
+
+    playwright-login [-s NAME] [--user TARGET] [--password TARGET] [--submit TARGET] [--as USERNAME]
+        On the browser's current page: get the password for the address of the
+        page holding the password field, fill it in, submit, and make sure the
+        password is left nowhere Claude reads. Prints status only, never the
+        password. TARGET is a ref from the snapshot (e12) or a selector;
+        --password defaults to input[type=password], and --user is left out on
+        a page that asks for the password alone. With the dialog, --user needs
+        --as: the dialog asks only for the password.
+
+    playwright-login [-s NAME] --username-only --user TARGET [--submit TARGET] [--as USERNAME]
+        For a site that asks for the username on a page of its own: fill in
+        the username of the login KeePassXC holds for the page's address (with
+        the dialog: the --as username), and submit. KeePassXC hands over the
+        whole login; the password is dropped unused. On the password page, run
+        the helper again without --user.
+
+    playwright-login [-s NAME] --passkey
+        After the page's passkey button was pressed (Verify, Sign in with a
+        passkey): have KeePassXC answer the passkey request the page is waiting
+        on, and hand the answer to the page. KeePassXC asks the user to
+        approve, and signs the page's challenge itself; the private key never
+        leaves it. If KeePassXC does not answer, the page's request is canceled,
+        so the page can offer its other sign-in options.
+
+    playwright-login --connect
+        Once: approve this helper in KeePassXC. Select the database it may
+        read first; KeePassXC accepts the connection only while that database
+        is selected and unlocked, and the helper locks it after every login.
+
+    playwright-login --status
+        Without any dialog: which password source is set, and is it ready?
+
+KeePassXC asks the user to allow every login unless they ticked "Remember".
+The password never reaches Claude:
+
+- KeePassXC's own relay, keepassxc-proxy (part of KeePassXC), talks to the
+  playwright-kpxc image's kpxc-client, run with no network and pinned in
+  ../playwright-cli/image.lock. Frames the client marks "relay" carry the
+  login to this helper and are never forwarded.
+- Or osascript shows the dialog and hands what the user typed to this helper
+  on its stdout. The prompt, which names the page's host, is an argument to
+  the script, never part of it, so nothing a page controls is run as
+  AppleScript. The dialog needs the helper to run outside Claude Code's
+  sandbox, as it does when sandbox.excludedCommands lists it.
+- The password goes into the browser on stdin, through `playwright-cli
+  fill-secret`, so it is on no command line.
+- Then: snapshots show password fields in plain text, the network log keeps
+  the login request's body, and some actions save a snapshot to the output
+  folder. So after submitting, the helper waits for the page to drop the
+  password (clearing it from every password field if it stays, closing the tab
+  as a last resort, or if the page put it in its address), clears the network
+  log, and deletes every file in the output folder that contains it.
+
+A passkey request reaches this helper because the browser image holds every
+page's passkey request for it (unhandled, such a request freezes the page in a
+headless browser). The helper reads the request and the page's origin from the
+browser, never from Claude, refuses a page that is not https, and passes the
+answer to the page on stdin through `playwright-cli passkey-answer`. The page
+takes it only for its own challenge and origin. The answer is a one-time
+signature, but the helper still keeps it out of its output and clears the
+network log afterwards.
+
+Every run appends one line of JSON to a use log, ~/.local/state/playwright-login/
+uses.jsonl (under $XDG_STATE_HOME when set; mode 600): when, which mode, the
+Claude Code session and project, the page (without its query and fragment, which
+can carry tokens), what was asked for (KeePassXC, or the user in a dialog), which
+login it returned, what went into the page, where the page ended up, and the result or the reason it
+stopped. "ok" means the helper finished its steps, not that the site accepted
+the login: where the page ended up says that. Never a password or a passkey answer: the line is redacted like every
+other output. A run that cannot open the log does not start, and a run ended by
+a signal is logged as terminated, after its cleanup.
+
+It refuses to run with PW_AGENT set: that is the playwright-guard hook's mark
+of a browser the web-browser agent drives, which reads untrusted pages and
+must never be signed in.
+
+Stdlib only, host Python 3.9, docker, and KeePassXC with browser integration on
+or, for the dialog, macOS.
+"""
+import argparse
+import hashlib
+import html
+import json
+import os
+import pathlib
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from datetime import datetime
+from urllib.parse import quote, quote_plus, urlsplit
+
+HERE = pathlib.Path(__file__).resolve().parent
+SHIM = HERE / "playwright-cli"
+LOCK = HERE.parent / "playwright-cli" / "image.lock"
+KEEPASSXC_PROXY = os.environ.get("KEEPASSXC_PROXY", "/Applications/KeePassXC.app/Contents/MacOS/keepassxc-proxy")
+CONFIG = pathlib.Path(os.environ.get("XDG_CONFIG_HOME") or pathlib.Path.home() / ".config") / "playwright-login"
+CONNECTION = CONFIG / "connection.json"
+SETTINGS = CONFIG / "settings.json"
+SOURCES = ("keepassxc", "dialog")
+OSASCRIPT = os.environ.get("PLAYWRIGHT_LOGIN_OSASCRIPT", "/usr/bin/osascript")
+STATE = pathlib.Path(os.environ.get("XDG_STATE_HOME") or pathlib.Path.home() / ".local" / "state") / "playwright-login"
+USES = STATE / "uses.jsonl"
+DIALOG_TIMEOUT = int(os.environ.get("PLAYWRIGHT_LOGIN_TIMEOUT", "300"))   # time to answer either dialog
+SETTLE = float(os.environ.get("PLAYWRIGHT_LOGIN_SETTLE", "10"))         # time for the page to drop the password
+PASSKEY_WAIT = float(os.environ.get("PLAYWRIGHT_LOGIN_PASSKEY_WAIT", "10"))   # time for the page to ask, once pressed
+MAX_FRAME = 1 << 20
+
+# Keep identical to the second smoke step of dev-infra's build-playwright-kpxc.yml.
+CLIENT_FLAGS = ["--init", "--network", "none", "--cap-drop=ALL", "--security-opt", "no-new-privileges",
+                "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,size=16m", "--memory", "128m",
+                "--pids-limit", "64"]
+
+INSPECT = ("el => JSON.stringify({type: el.type || '', url: el.ownerDocument.location.href,"
+           " form: !!el.form, action: el.form ? el.form.action : ''})")
+# The passkey request the page is holding (see the browser image's pw-passkey.js), and the page's own origin.
+PENDING = ("JSON.stringify({held: window.__pwPasskey ? window.__pwPasskey.pending() : 'none',"
+           " origin: location.origin, href: location.href})")
+PAGE_NOW = ("JSON.stringify({url: location.href, title: document.title,"
+            " fields: document.querySelectorAll('input[type=password]').length})")
+CLEAR = ("async page => { let n = 0; for (const f of page.frames())"
+         " for (const field of await f.locator('input[type=password]').all())"
+         " { await field.fill('').catch(() => {}); n++; } return n; }")
+
+
+class Stop(Exception):
+    """A reason to stop."""
+
+
+class Terminated(Exception):
+    """A signal asked this run to end."""
+
+
+def on_signal(signum, frame):
+    for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(s, signal.SIG_IGN)   # only once, so the cleanup this unwinds into can finish
+    raise Terminated(signal.Signals(signum).name)
+
+
+# Every form of the password once it is known. Everything printed passes through
+# redact(), so no message can carry it, whatever a page or a tool put in it.
+SECRET_FORMS = []
+
+
+def redact(text):
+    for form in SECRET_FORMS:
+        text = text.replace(form, "<redacted>")
+    return text
+
+
+def say(msg, prefix="playwright-login: "):
+    print(redact(prefix + msg), flush=True)
+
+
+# --- the use log ----------------------------------------------------------------------------------
+
+# This run, as main() writes it to the use log: filled in as the run goes, so a run that stops early
+# still says how far it got.
+RECORD = {}
+
+
+def page_address(url):
+    """url without its query, fragment, user or password: those can carry tokens."""
+    u = urlsplit(url)
+    try:
+        port = f":{u.port}" if u.port else ""
+    except ValueError:
+        port = ""
+    if u.scheme and u.hostname:
+        return f"{u.scheme}://{u.hostname}{port}{u.path}"
+    return url.split("?")[0].split("#")[0]
+
+
+def project_root():
+    root = subprocess.run(["git", "-C", os.getcwd(), "rev-parse", "--show-toplevel"],
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.decode().strip()
+    return pathlib.Path(root or os.path.realpath(os.getcwd()))
+
+
+def open_log():
+    """The use log, open for appending. A run that cannot be logged does not start."""
+    try:
+        STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(STATE, 0o700)
+        fd = os.open(str(USES), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    except OSError as e:
+        raise Stop(f"cannot write the use log {USES} ({e.strerror}), so nothing was done; "
+                   "ask the user to fix it") from None
+    return os.fdopen(fd, "a")
+
+
+# --- the KeePassXC side ---------------------------------------------------------------------------
+
+def client_image():
+    try:
+        lines = LOCK.read_text().splitlines()
+    except OSError:
+        raise Stop(f"no pinned images at {LOCK}; ask the user to run playwright-cli-pull") from None
+    refs = [ln.split("=", 1)[1].strip() for ln in lines if ln.startswith("kpxc=")]
+    if len(refs) != 1 or "@sha256:" not in refs[0]:
+        raise Stop(f"{LOCK} does not pin the KeePassXC client (a kpxc= line with a digest); "
+                   "ask the user to run playwright-cli-pull")
+    if subprocess.run(["docker", "image", "inspect", refs[0]], stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL).returncode != 0:
+        raise Stop(f"the pinned KeePassXC client image is not on this computer: {refs[0]}; "
+                   "ask the user to run playwright-cli-pull")
+    return refs[0]
+
+
+def run_client(args, mount_connection=True):
+    """Run kpxc-client with keepassxc-proxy on the other end of its stdin and stdout.
+    Returns (exit code, relay frames, its status lines). Relay frames are never forwarded."""
+    image = client_image()
+    if not os.access(KEEPASSXC_PROXY, os.X_OK):
+        raise Stop(f"KeePassXC's relay is not at {KEEPASSXC_PROXY}: is KeePassXC installed?")
+    mount = []
+    if mount_connection:
+        if not CONNECTION.is_file():
+            raise Stop("this helper is not connected to KeePassXC yet; ask the user to select the database "
+                       "it may read, then run playwright-login --connect")
+        mount = ["-v", f"{CONNECTION}:/run/kpxc/connection.json:ro"]
+    cmd = ["docker", "run", "-i", "--rm", "--pull", "never", *CLIENT_FLAGS, *mount, image, "kpxc-client", *args]
+    with tempfile.TemporaryFile() as err:
+        proxy = subprocess.Popen([KEEPASSXC_PROXY], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL)
+        client = subprocess.Popen(cmd, stdin=proxy.stdout, stdout=subprocess.PIPE, stderr=err)
+        proxy.stdout.close()
+        relay = []
+
+        def pump():
+            try:
+                while True:
+                    hdr = client.stdout.read(4)
+                    if len(hdr) < 4:
+                        return
+                    (n,) = struct.unpack("=I", hdr)
+                    if n > MAX_FRAME:
+                        return
+                    body = client.stdout.read(n)
+                    try:
+                        frame = json.loads(body)
+                    except ValueError:
+                        return
+                    if isinstance(frame, dict) and "relay" in frame:
+                        relay.append(frame)
+                    else:
+                        proxy.stdin.write(hdr + body)
+                        proxy.stdin.flush()
+            except (BrokenPipeError, OSError):
+                return
+            finally:
+                try:
+                    proxy.stdin.close()
+                except OSError:
+                    pass
+
+        pumper = threading.Thread(target=pump, daemon=True)
+        pumper.start()
+        try:
+            rc = client.wait(timeout=DIALOG_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            client.kill()
+            client.wait()
+            rc = None
+        except BaseException:   # a signal (see on_signal): leave no client or relay behind
+            client.terminate()
+            proxy.kill()
+            raise
+        pumper.join(5)
+        if proxy.poll() is None:
+            proxy.kill()
+        proxy.wait()
+        err.seek(0)
+        lines = err.read().decode(errors="replace").splitlines()
+    if rc is None:
+        raise Stop(f"KeePassXC did not answer within {DIALOG_TIMEOUT}s (is its dialog still open?)")
+    return rc, relay, lines
+
+
+def connect():
+    RECORD["asked"] = "connection"
+    rc, relay, lines = run_client(["connect"], mount_connection=False)
+    for line in lines:
+        say(line, prefix="")
+    done = [f for f in relay if f.get("relay") == "connected"]
+    if rc != 0 or len(done) != 1:
+        raise Stop("not connected")
+    CONFIG.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(CONFIG, 0o700)
+    fd = os.open(str(CONNECTION) + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump({"id": done[0]["id"], "idKey": done[0]["idKey"]}, f)
+    os.replace(str(CONNECTION) + ".tmp", CONNECTION)
+    RECORD["connection"] = done[0]["id"]
+    say(f"connected as {done[0]['id']!r}; the connection is in {CONNECTION}")
+
+
+def status():
+    RECORD["asked"] = "status"
+    source = RECORD["source"] = password_source()
+    if source == "dialog":
+        dialog_available()
+        say("passwords: the user types each one into a dialog")
+        say("passkeys: from KeePassXC" if CONNECTION.is_file()
+            else "passkeys: none (they need KeePassXC and playwright-login --connect)")
+        say("ready")
+        return
+    say("passwords and passkeys: from KeePassXC")
+    rc, _, lines = run_client(["status"])
+    for line in lines:
+        say(line, prefix="")
+    if rc != 0:
+        raise Stop("not ready: ask the user to unlock and select the database this helper is connected to")
+    say("ready")
+
+
+# --- where passwords come from --------------------------------------------------------------------
+
+def password_source():
+    """keepassxc or dialog: the user's choice, or KeePassXC for a helper connected to it before the choice existed."""
+    try:
+        source = json.loads(SETTINGS.read_text()).get("source")
+    except FileNotFoundError:
+        source = "keepassxc" if CONNECTION.is_file() else None
+    except (OSError, ValueError, AttributeError):
+        raise Stop(f"{SETTINGS} is unreadable; ask the user to fix it, or to choose again with "
+                   "playwright-login --source keepassxc or --source dialog") from None
+    if source is None:
+        raise Stop("no password source is chosen: ask the user whether passwords should come from KeePassXC "
+                   "(playwright-login --source keepassxc, then --connect) or be typed by them into a dialog "
+                   "(playwright-login --source dialog)")
+    if source not in SOURCES:
+        raise Stop(f"{SETTINGS} names an unknown password source {source!r}; ask the user to choose again with "
+                   "playwright-login --source keepassxc or --source dialog")
+    return source
+
+
+def set_source(source):
+    RECORD.update(asked="nothing", source=source)
+    if source == "dialog":
+        dialog_available()
+    CONFIG.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(CONFIG, 0o700)
+    fd = os.open(str(SETTINGS) + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump({"source": source}, f)
+        f.write("\n")
+    os.replace(str(SETTINGS) + ".tmp", SETTINGS)
+    if source == "dialog":
+        say("passwords: the user types each one into a dialog that names the site; give the username with --as")
+    elif CONNECTION.is_file():
+        say("passwords: from KeePassXC, which this helper is connected to")
+    else:
+        say("passwords: from KeePassXC; next, with the user present, run playwright-login --connect")
+
+
+# The prompt and the time limit are arguments, so nothing a page controls is ever parsed as AppleScript.
+DIALOG = ('on run argv\n'
+          'set r to display dialog (item 1 of argv) default answer "" with hidden answer with title '
+          '"playwright-login" buttons {"Cancel", "Sign in"} default button "Sign in" cancel button "Cancel" '
+          'with icon caution giving up after (item 2 of argv as integer)\n'
+          'if gave up of r then return ""\n'
+          'return text returned of r\n'
+          'end run')
+
+
+def dialog_available():
+    if sys.platform != "darwin" or not os.access(OSASCRIPT, os.X_OK):
+        raise Stop("the password dialog needs macOS (osascript); ask the user to use KeePassXC instead: "
+                   "playwright-login --source keepassxc")
+
+
+def dialog_login(url, username):
+    """(username, the password the user typed into a dialog naming url's host). Redacts it from then on."""
+    RECORD.update(asked="dialog", **({"as": username} if username else {}))
+    dialog_available()
+    host = urlsplit(url).hostname
+    prompt = ((f"Password for {username} at {host}" if username else f"Password for {host}")
+              + "\n\nType it only if this is the site you meant to sign in to. Claude never sees it.")
+    say(f"asking the user for the password for {host} in a dialog")
+    try:
+        p = subprocess.run([OSASCRIPT, "-e", DIALOG, prompt, str(DIALOG_TIMEOUT)], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=DIALOG_TIMEOUT + 30)
+    except subprocess.TimeoutExpired:
+        raise Stop(f"the password dialog was not answered within {DIALOG_TIMEOUT}s") from None
+    out = p.stdout.decode(errors="replace")
+    secret = out[:-1] if out.endswith("\n") else out
+    SECRET_FORMS[:] = variants(secret) if secret else []
+    if p.returncode != 0:
+        why = p.stderr.decode(errors="replace").strip()
+        if "(-128)" in why:
+            raise Stop("the user canceled the password dialog")
+        raise Stop(f"could not show the password dialog ({why[-200:]}). playwright-login must run outside Claude "
+                   "Code's sandbox: call it bare, with no pipe or second command, and sandbox.excludedCommands "
+                   "must list it")
+    if not secret:
+        raise Stop(f"the password dialog timed out after {DIALOG_TIMEOUT}s, or was answered with no password")
+    RECORD["login"] = username or ""
+    return username or "", secret
+
+
+def fetch_login(url, username, source):
+    """(username, password) for url from source. Redacts the password from then on."""
+    return dialog_login(url, username) if source == "dialog" else keepassxc_login(url, username)
+
+
+# --- the browser side -----------------------------------------------------------------------------
+
+class Browser:
+    """This session's browser, through the playwright-cli shim next to this script."""
+
+    def cli(self, *args, stdin=None, check=True):
+        p = subprocess.run([str(SHIM), *args], input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if check and p.returncode != 0:
+            raise Stop(f"playwright-cli {args[0] if args[0] != '--raw' else args[1]} failed: "
+                       + (p.stdout + p.stderr).decode(errors="replace").strip()[-300:])
+        return p
+
+    def eval_json(self, fn, target=None):
+        """Run fn, which returns JSON.stringify(...), and return the decoded value."""
+        out = self.cli("--raw", "eval", fn, *([target] if target else [])).stdout.decode().strip()
+        return json.loads(json.loads(out))   # --raw prints the returned string as a JSON string
+
+    def outdir(self):
+        """The folder the shim mounts into the browser: <project root>/.playwright-cli/<session id>."""
+        return project_root() / ".playwright-cli" / os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+
+
+def variants(secret):
+    """The password as it may appear in a snapshot, a URL or a request body."""
+    return sorted({secret, quote(secret, safe=""), quote_plus(secret), json.dumps(secret)[1:-1],
+                   html.escape(secret)} - {""}, key=len, reverse=True)
+
+
+def holds(data, secret):
+    return any(v.encode() in data for v in variants(secret))
+
+
+def keepassxc_login(url, username):
+    """(username, password) of the login KeePassXC holds for url. Redacts the password from then on."""
+    RECORD.update(asked="login", **({"as": username} if username else {}))
+    rc, relay, lines = run_client(["login", url] + (["--as", username] if username else []))
+    got = [f for f in relay if f.get("relay") == "login"]
+    secret = got[0].get("password") or "" if len(got) == 1 else ""
+    SECRET_FORMS[:] = variants(secret) if secret else []
+    reasons = [f.get("reason", "") for f in relay if f.get("relay") == "error"]
+    for line in lines:
+        if line not in ("kpxc-client: " + r for r in reasons):   # the reason is printed once, below
+            say(line, prefix="")
+    if rc != 0 or not secret:
+        raise Stop(reasons[0] if reasons else "KeePassXC gave no login")
+    RECORD["login"] = got[0].get("login") or ""
+    return RECORD["login"], secret
+
+
+def submit(b, opts, field, target):
+    """Submit the form holding target: through --submit's button, the form itself, or Enter."""
+    if opts.submit:
+        return b.cli("--raw", "click", opts.submit, check=False)
+    if field["form"]:
+        return b.cli("--raw", "eval", "el => { el.form.requestSubmit(); }", target, check=False)
+    return b.cli("--raw", "press", "Enter", check=False)
+
+
+def login(opts):
+    source = password_source()
+    if source == "dialog" and opts.user and not opts.username:
+        raise Stop("the dialog asks only for the password: ask the user for their username and rerun with "
+                   "--as <username>, or leave out --user if the page already has the username")
+    b = Browser()
+    field = b.eval_json(INSPECT, opts.password)
+    url = field["url"]
+    RECORD["page"] = page_address(url)
+    if field["type"] != "password":
+        raise Stop(f"{opts.password} is not a password field (it is type={field['type']!r}); "
+                   "pass the password field's ref with --password")
+    if urlsplit(url).scheme != "https":
+        raise Stop(f"refusing to send a password to a page that is not https: {url}")
+    if field["form"] and urlsplit(field["action"]).scheme not in ("https", "javascript"):
+        raise Stop(f"refusing: the form would send the password to {field['action']}, which is not https")
+    say(f"login page {url}")
+    user, secret = fetch_login(url, opts.username, source)
+
+    try:
+        if opts.user:
+            b.cli("--raw", "fill", opts.user, user)
+        p = b.cli("fill-secret", opts.password, stdin=(secret + "\n").encode(), check=False)
+        if p.returncode != 0:
+            raise Stop("filling the password failed: " + (p.stdout + p.stderr).decode(errors="replace")[-300:])
+        RECORD["filled"] = "username and password" if opts.user else "password"
+        p = submit(b, opts, field, opts.password)
+        say(f"filled the login {user!r} and submitted it")
+        if p.returncode != 0:   # a navigation can end the command early, so look at the page regardless
+            say("the submit step reported: " + (p.stdout + p.stderr).decode(errors="replace").strip()[-200:])
+        settle(b, secret)
+    finally:
+        cleanup(b, secret)
+
+
+def username_step(opts):
+    """Fill in only the username, for a site that asks for the password on a page of its own."""
+    source = password_source()
+    if source == "dialog" and not opts.username:
+        raise Stop("with the dialog, the username comes from --as: ask the user for it, then rerun with --as")
+    b = Browser()
+    field = b.eval_json(INSPECT, opts.user)
+    url = field["url"]
+    RECORD["page"] = page_address(url)
+    if field["type"] == "password":
+        raise Stop(f"{opts.user} is a password field: run playwright-login without --username-only")
+    if urlsplit(url).scheme != "https":
+        raise Stop(f"refusing to ask KeePassXC for a login for a page that is not https: {url}")
+    if field["form"] and urlsplit(field["action"]).scheme not in ("https", "javascript"):
+        raise Stop(f"refusing: the form would send the username to {field['action']}, which is not https")
+    say(f"username page {url}")
+    if source == "dialog":
+        user = RECORD["login"] = opts.username
+        RECORD["asked"] = "nothing"
+    else:
+        user, secret = keepassxc_login(url, opts.username)
+        del secret   # only the username goes into this page; the password stays redacted
+    if not user:
+        raise Stop("the login KeePassXC holds for this site has no username")
+    b.cli("--raw", "fill", opts.user, user)
+    RECORD["filled"] = "username"
+    p = submit(b, opts, field, opts.user)
+    say(f"filled the username {user!r} and submitted it")
+    if p.returncode != 0:   # a navigation can end the command early, so look at the page regardless
+        say("the submit step reported: " + (p.stdout + p.stderr).decode(errors="replace").strip()[-200:])
+    deadline = time.monotonic() + SETTLE
+    while True:   # give the site a moment to show its password page
+        time.sleep(1)
+        now = b.eval_json(PAGE_NOW)
+        if now["fields"] or time.monotonic() >= deadline:
+            break
+    RECORD["landed"] = page_address(now["url"])
+    say(f"the page is now {now['url']} ({now['title']!r})")
+    if now["fields"]:
+        say("it asks for the password: run playwright-login without --user"
+            + (", with the same --as" if opts.username else ""))
+    else:
+        say("no password field yet: take a snapshot to see the next step")
+
+
+def settle(b, secret):
+    """Wait for the page to drop the password, then take it off the page if it has not."""
+    deadline = time.monotonic() + SETTLE
+    while True:
+        time.sleep(1)
+        if holds(b.cli("--raw", "eval", "location.href", check=False).stdout, secret):
+            b.cli("--raw", "tab-close", check=False)
+            raise Stop("the site put the password in the page's address, so the tab was closed; "
+                       "open a new one with playwright-cli tab-new")
+        if not holds(b.cli("--raw", "snapshot", check=False).stdout, secret):
+            break
+        if time.monotonic() >= deadline:
+            b.cli("--raw", "run-code", CLEAR, check=False)
+            if holds(b.cli("--raw", "snapshot", check=False).stdout, secret):
+                b.cli("--raw", "tab-close", check=False)
+                raise Stop("the password stayed on the page after clearing its password fields, so the tab "
+                           "was closed; open a new one with playwright-cli tab-new")
+            say(f"the page still held the password after {SETTLE:.0f}s, so its password fields were cleared")
+            break
+    now = b.eval_json(PAGE_NOW)
+    RECORD["landed"] = page_address(now["url"])
+    say(f"the page is now {now['url']} ({now['title']!r})")
+    if now["fields"]:
+        say("a password field is still on the page: the login may have failed or need another step; "
+            "take a snapshot to see")
+
+
+def cleanup(b, secret):
+    b.cli("--raw", "requests", "--clear", check=False)
+    removed = 0
+    outdir = b.outdir()
+    if outdir.is_dir():
+        for path in outdir.rglob("*"):
+            try:
+                if path.is_file() and not path.is_symlink() and holds(path.read_bytes(), secret):
+                    path.unlink()
+                    removed += 1
+            except OSError:
+                pass
+    say("cleared the browser's network log"
+        + (f"; deleted {removed} file{'s' if removed != 1 else ''} in the output folder that held the password"
+           if removed else ""))
+
+
+def passkey():
+    b = Browser()
+    deadline = time.monotonic() + PASSKEY_WAIT
+    while True:   # a page often fetches its challenge first, so give it a moment after the button
+        page = b.eval_json(PENDING)
+        if page["held"] == "none":
+            raise Stop("this browser does not hold passkey requests: its image predates passkey support. Ask the "
+                       "user to run playwright-cli-pull if they have not, then to start a new Claude Code session: "
+                       "a running browser keeps the image it started with")
+        if page["held"]:
+            break
+        if time.monotonic() >= deadline:
+            raise Stop("no passkey request is waiting on this page: press the site's passkey button first "
+                       "(such as Verify, or Sign in with a passkey), then run playwright-login --passkey")
+        time.sleep(1)
+    RECORD["page"] = page_address(page.get("href") or page["origin"])
+    held = json.loads(page["held"])
+    origin, request = held.get("origin") or "", held.get("request") or {}
+    if origin != page["origin"]:
+        raise Stop(f"the held passkey request names the origin {origin}, not this page's {page['origin']}")
+    if urlsplit(origin).scheme != "https":
+        raise Stop(f"refusing to answer a passkey request from a page that is not https: {origin}")
+    left = (request.get("timeout") or 0) / 1000
+    if left < 5:
+        raise Stop("the page stops waiting for its passkey in under 5 seconds: press its passkey button again, "
+                   "then run playwright-login --passkey")
+    n = len(request.get("allowCredentials") or [])
+    rp = repr(request["rpId"]) if request.get("rpId") else "its own domain"
+    say(f"passkey request from {origin} for {rp}, allowing "
+        f"{n or 'any'} passkey{'' if n == 1 else 's'}; the page waits {left:.0f}s more")
+
+    RECORD.update(asked="passkey", rp=request.get("rpId") or urlsplit(origin).hostname, allowed=n)
+    try:
+        rc, relay, lines = run_client(["passkey", origin, json.dumps(request)])
+    except Stop as e:
+        b.cli("--raw", "eval", "() => window.__pwPasskey.cancel()", check=False)
+        raise Stop(f"{e}; the page's passkey request was canceled, so it can offer its other sign-in "
+                   "options") from None
+    got = [f.get("credential") for f in relay if f.get("relay") == "passkey"]
+    answer = got[0] if len(got) == 1 and isinstance(got[0], dict) else None
+    fields = answer.get("response") if answer else None
+    if not isinstance(fields, dict):
+        answer = None
+    else:
+        SECRET_FORMS[:] = sorted({json.dumps(answer)} | {v for v in fields.values() if isinstance(v, str) and v},
+                                 key=len, reverse=True)
+    reasons = [f.get("reason", "") for f in relay if f.get("relay") == "error"]
+    for line in lines:
+        if line not in ("kpxc-client: " + r for r in reasons):   # the reason is printed once, below
+            say(line, prefix="")
+    del relay, got
+
+    try:
+        if rc != 0 or not answer:
+            b.cli("--raw", "eval", "() => window.__pwPasskey.cancel()", check=False)
+            raise Stop((reasons[0] if reasons else "KeePassXC gave no passkey answer")
+                       + "; the page's passkey request was canceled, so it can offer its other sign-in options")
+        before = b.cli("--raw", "eval", "location.href", check=False).stdout
+        p = b.cli("passkey-answer", stdin=(json.dumps(answer) + "\n").encode(), check=False)
+        verdict = (p.stdout + p.stderr).decode(errors="replace").strip()
+        if p.returncode != 0:
+            raise Stop("the page did not take KeePassXC's answer: " + verdict[-300:]
+                       + ("; it stopped waiting before KeePassXC answered, so press its passkey button again, "
+                          "then run playwright-login --passkey" if "no passkey request is waiting" in verdict else ""))
+        RECORD["filled"] = "passkey answer"
+        say("handed KeePassXC's answer to the page")
+        deadline = time.monotonic() + SETTLE
+        while time.monotonic() < deadline:
+            time.sleep(1)
+            if b.cli("--raw", "eval", "location.href", check=False).stdout != before:
+                break
+        now = b.eval_json("JSON.stringify({url: location.href, title: document.title})")
+        RECORD["landed"] = page_address(now["url"])
+        say(f"the page is now {now['url']} ({now['title']!r})")
+    finally:
+        b.cli("--raw", "requests", "--clear", check=False)
+        say("cleared the browser's network log")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="playwright-login", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("-s", "--session", help="the playwright-cli browser to use (as playwright-cli -s)")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--source", choices=SOURCES,
+                      help="where passwords come from: KeePassXC, or the user typing into a dialog (once)")
+    mode.add_argument("--connect", action="store_true", help="approve this helper in KeePassXC (once)")
+    mode.add_argument("--status", action="store_true", help="check KeePassXC is ready, without dialogs")
+    mode.add_argument("--passkey", action="store_true",
+                      help="answer the passkey request the page is waiting on, once its passkey button was pressed")
+    mode.add_argument("--username-only", action="store_true",
+                      help="fill only the username field (--user), for a site that asks for the password next")
+    ap.add_argument("--user", metavar="TARGET", help="the username field (a snapshot ref or selector)")
+    ap.add_argument("--password", metavar="TARGET", default="input[type=password]",
+                    help="the password field (default: input[type=password])")
+    ap.add_argument("--submit", metavar="TARGET", help="a button to click instead of submitting the form")
+    ap.add_argument("--as", dest="username", metavar="USERNAME",
+                    help="which login, when KeePassXC holds several for the site; with the dialog, the username")
+    opts = ap.parse_args(argv)
+    if opts.passkey and (opts.user or opts.submit or opts.username or opts.password != "input[type=password]"):
+        ap.error("--passkey takes no --user, --password, --submit or --as: the page's request names the passkey")
+    if opts.source and (opts.session or opts.user or opts.submit or opts.username
+                        or opts.password != "input[type=password]"):
+        ap.error("--source takes no other options")
+    if opts.username_only and (not opts.user or opts.password != "input[type=password]"):
+        ap.error("--username-only needs --user and takes no --password: it fills only the username field")
+
+    started = time.monotonic()
+    RECORD.update(time=datetime.now().astimezone().isoformat(timespec="seconds"),
+                  mode=("source" if opts.source else "connect" if opts.connect else "status" if opts.status
+                        else "passkey" if opts.passkey
+                        else "username" if opts.username_only else "login"),
+                  result=None, session=os.environ.get("CLAUDE_CODE_SESSION_ID") or None, project=str(project_root()),
+                  **({"browser": opts.session} if opts.session else {}),
+                  **({"agent": os.environ["PW_AGENT"]} if os.environ.get("PW_AGENT") else {}))
+    try:
+        log = open_log()
+    except Stop as e:
+        say(str(e))
+        return 1
+    for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(s, on_signal)
+    code = 1
+    try:
+        if os.environ.get("PW_AGENT"):
+            raise Stop("refusing: PW_AGENT is set, so this is a web-browser agent's browser, which reads untrusted "
+                       "pages and must never be signed in. Sign in only in this session's own browser.")
+        if opts.session:
+            os.environ["PLAYWRIGHT_CLI_SESSION"] = opts.session
+        if opts.source:
+            set_source(opts.source)
+        elif opts.connect:
+            connect()
+        elif opts.status:
+            status()
+        elif opts.passkey:
+            passkey()
+        elif opts.username_only:
+            username_step(opts)
+        else:
+            login(opts)
+        RECORD["result"], code = "ok", 0
+    except Stop as e:
+        RECORD.update(result="stopped", reason=str(e))
+        say(str(e))
+    except Terminated as e:
+        RECORD.update(result="terminated", reason=f"ended by {e}")
+        say(f"ended by {e}")
+    except BaseException as e:
+        RECORD.update(result="crashed", reason=type(e).__name__)
+        raise
+    finally:
+        RECORD["seconds"] = round(time.monotonic() - started, 1)
+        with log:
+            log.write(redact(json.dumps(RECORD)) + "\n")
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

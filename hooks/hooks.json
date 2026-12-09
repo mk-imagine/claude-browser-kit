@@ -1,0 +1,16 @@
+{
+  "description": "playwright-guard confines the web-browser agent to plain playwright-cli commands in its own browser, and in auto mode asks before a command opens a host port to the browser. playwright-session-end removes the ending session's browser containers and network.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [{ "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/playwright-guard\"" }]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [{ "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/playwright-session-end\"", "timeout": 5 }]
+      }
+    ]
+  }
+}

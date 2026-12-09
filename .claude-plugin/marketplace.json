@@ -1,0 +1,11 @@
+{
+  "name": "browser-kit",
+  "owner": { "name": "mk-imagine" },
+  "plugins": [
+    {
+      "name": "browser-kit",
+      "source": "./",
+      "description": "Headless browser in Docker, a sandboxed web-reading agent, and sign-in that keeps passwords out of the conversation."
+    }
+  ]
+}
