@@ -72,6 +72,8 @@ elif mode == "login":
     send({{"relay": "login", "name": "Example", "login": client["login"], "password": client["password"]}})
 elif mode == "passkey":
     send({{"relay": "passkey", "credential": client["credential"]}})
+if client.get("then_page"):   # the page changed while KeePassXC asked the user
+    pf = state / "page.json"; pg = json.loads(pf.read_text()); pg.update(client["then_page"]); pf.write_text(json.dumps(pg))
 sys.exit(0)
 """
 
@@ -90,17 +92,38 @@ while True:
 
 # The login page. "after" decides what submitting does: "navigate" leaves the form, "stay" keeps the
 # password in the field (until cleared), "stuck" keeps it even when cleared, "url" puts it in the address.
+# "signal_on" names one step (fill, fill-secret, submit, snapshot) after which the page sends the helper SIGTERM,
+# once, as Claude Code does when a command times out or the user presses Esc. "fill_partly": fill-secret fills the
+# field, then fails. "snapshot_fails" (true, or how many times), "href_fails", "tab_close_fails", "close_fails":
+# those commands fail, as they can while a page navigates. Targets resolve as the real CLI's do: the helper's
+# [data-playwright-login="<mark>"] only while the page holds that "mark", and a snapshot ref (e6, f2e6) only until
+# the page changes ("refs_stale"). "depth": how many frames down the field is.
 FAKE_CLI = r"""#!{python}
 import json, os, pathlib, sys
 state = pathlib.Path(os.environ["FAKE_STATE"])
 page = json.loads((state / "page.json").read_text())
 args = sys.argv[1:]
 stdin = sys.stdin.buffer.read().decode() if args and args[0] in ("fill-secret", "passkey-answer") else ""
+marker = pathlib.Path(os.environ["XDG_STATE_HOME"]) / "playwright-login/active" / os.environ["CLAUDE_CODE_SESSION_ID"]
+held = marker.read_text().splitlines()[0] if marker.is_file() else None   # the token a sign-in holds the browser by
 with open(state / "cli-calls.jsonl", "a") as f:
-    f.write(json.dumps({{"args": args, "stdin": stdin, "session": os.environ.get("PLAYWRIGHT_CLI_SESSION")}}) + "\n")
+    f.write(json.dumps({{"args": args, "stdin": stdin, "session": os.environ.get("PLAYWRIGHT_CLI_SESSION"),
+                        "token": os.environ.get("PW_LOGIN_TOKEN"), "held": held}}) + "\n")
 raw = args[0] == "--raw"
 cmd, rest = (args[1], args[2:]) if raw else (args[0], args[1:])
+import re
+def resolve(target):
+    m = re.fullmatch(r'\[data-playwright-login="([0-9a-f]+)"\]', target)
+    stale = page.get("refs_stale") and re.fullmatch(r"(f\d+)?e\d+", target)
+    if (m and page.get("mark") != m.group(1)) or (not m and stale):
+        print("### Error"); print(target + " does not match any elements."); sys.exit(1)
 def save(): (state / "page.json").write_text(json.dumps(page))
+def maybe_signal(step):
+    if page.get("signal_on") == step and not page.get("signaled"):
+        page["signaled"] = True; save()
+        os.kill(os.getppid(), __import__("signal").SIGTERM)
+        __import__("time").sleep(10)   # the helper ends this command when it stops
+def blank(): page.update(url="about:blank", title="", value="", fields=0)
 def snapshot_file():   # what a real action writes to the output folder
     out = pathlib.Path(os.environ["FAKE_OUTDIR"]); out.mkdir(parents=True, exist_ok=True)
     (out / f"page-{{len(list(out.iterdir()))}}.yml").write_text(f'- textbox "Password": {{page["value"]}}\n',
@@ -114,43 +137,69 @@ def submit():
     elif page["after"] == "url":
         page["url"] = "https://example.com/?p=" + __import__("urllib.parse").parse.quote_plus(page["value"])
     save()
+    maybe_signal("submit")
 if cmd == "passkey-answer":
     if not page.get("held") or page.get("gave_up"):   # gave_up: the page stopped waiting while KeePassXC asked
         print(json.dumps("no passkey request is waiting: the page stopped waiting, or never asked")); sys.exit(1)
     page.update(answered=json.loads(stdin), held=None, url="https://example.com/console", title="Console"); save()
     print(json.dumps("answered"))
 elif cmd == "fill-secret":
+    resolve(args[1])
     if page.get("fill_fails"):
         sys.stderr.buffer.write(("error filling " + stdin.strip()).encode()); sys.exit(1)
     page["value"] = stdin[:-1]; save()
+    if page.get("fill_partly"):
+        sys.stderr.buffer.write(b"### Error: the page changed while filling"); sys.exit(1)
+    maybe_signal("fill-secret")
 elif cmd == "fill":
+    resolve(rest[0])
     page["user"] = rest[1]; save()
+    maybe_signal("fill")
 elif cmd == "eval":
     fn = rest[0]
+    if len(rest) > 1:
+        resolve(rest[1])
     if "__pwPasskey.pending()" in fn:
         print(json.dumps(json.dumps({{"held": page.get("held"), "origin": "/".join(page["url"].split("/")[:3]),
                                      "href": page["url"]}})))
     elif "__pwPasskey.cancel()" in fn:
         page.update(held=None, canceled=True); save()
     elif "type: el.type" in fn:
+        marked = re.search(r"setAttribute\('data-playwright-login', '([0-9a-f]+)'\)", fn)
+        if marked:
+            page["mark"] = marked.group(1); save()
         print(json.dumps(json.dumps({{"type": page["type"], "url": page["url"], "form": page["form"],
-                                     "action": page["action"]}})))
+                                     "action": page["action"], "depth": page.get("depth", 0),
+                                     "mark": page.get("mark")}})))
     elif "requestSubmit" in fn:
         submit()
     elif fn == "location.href":
+        if page.get("href_fails"):
+            print("### Error: Execution context was destroyed"); sys.exit(1)
         print(json.dumps(page["url"]))
     elif "document.title" in fn:
         print(json.dumps(json.dumps({{"url": page["url"], "title": page["title"], "fields": page["fields"]}})))
 elif cmd in ("press", "click"):
     snapshot_file(); submit()
 elif cmd == "snapshot":
+    if page.get("snapshot_fails"):
+        if page["snapshot_fails"] is not True:
+            page["snapshot_fails"] -= 1; save()
+        print("### Error: Execution context was destroyed, most likely because of a navigation"); sys.exit(1)
     sys.stdout.buffer.write((f'- textbox "Password" [ref=e6]: {{page["value"]}}' if page["fields"]
                              else '- heading "Home"').encode())
+    maybe_signal("snapshot")
 elif cmd == "run-code":
     if page["after"] != "stuck":
         page["value"] = ""; save()
-elif cmd == "tab-close":
-    page.update(closed=True); save()
+elif cmd == "tab-close":   # like the real one: a blank page takes its place
+    if page.get("tab_close_fails"):
+        print("### Error: the tab did not close"); sys.exit(1)
+    blank(); page.update(closed=True); save()
+elif cmd == "close":
+    if page.get("close_fails"):
+        print("### Error: the browser did not close"); sys.exit(1)
+    blank(); page.update(browser_closed=True); save()
 """
 
 FAKE_OSASCRIPT = r"""#!{python}
@@ -159,6 +208,8 @@ state = pathlib.Path(os.environ["FAKE_STATE"])
 with open(state / "osascript-calls.jsonl", "a") as f:
     f.write(json.dumps(sys.argv[1:]) + "\n")
 answer = json.loads((state / "dialog.json").read_text())
+if answer.get("then_page"):   # the page changed while the user typed
+    pf = state / "page.json"; pg = json.loads(pf.read_text()); pg.update(answer["then_page"]); pf.write_text(json.dumps(pg))
 sys.stdout.write(answer.get("stdout", ""))
 sys.stderr.write(answer.get("stderr", ""))
 sys.exit(answer.get("code", 0))
@@ -266,6 +317,27 @@ class Fake:
     def page_state(self):
         return json.loads((self.state / "page.json").read_text())
 
+    def marker(self):
+        return self.state_home / "playwright-login/active" / SID
+
+    def hold(self, pid, token="t0k3n", browser=""):
+        """A marker as a sign-in leaves it when it is killed."""
+        self.marker().parent.mkdir(parents=True, exist_ok=True)
+        self.marker().write_text(f"{token}\npid={pid}\nbrowser={browser}\nroot={self.project.resolve()}\n"
+                                 f"created={time.time()}\n")
+
+    def wait_for_keepassxc(self):
+        deadline = time.monotonic() + 30
+        while not self.kpxc_runs() and time.monotonic() < deadline:
+            time.sleep(0.2)
+        time.sleep(0.5)
+
+
+def dead_pid():
+    p = subprocess.Popen(["true"])
+    p.wait()
+    return p.pid
+
 
 class Login(unittest.TestCase):
     def setUp(self):
@@ -292,7 +364,8 @@ class Login(unittest.TestCase):
         self.assertNoSecret(out)
         calls = [(c["args"], c["stdin"]) for c in self.f.cli_calls()]
         self.assertIn((["--raw", "fill", "e4", "alice"], ""), calls)
-        self.assertEqual([c for c in calls if c[0][0] == "fill-secret"], [(["fill-secret", "e6"], SECRET + "\n")])
+        marked = '[data-playwright-login="%s"]' % self.f.page_state()["mark"]
+        self.assertEqual([c for c in calls if c[0][0] == "fill-secret"], [(["fill-secret", marked], SECRET + "\n")])
         self.assertTrue(self.f.page_state()["submitted"])
         self.assertIn("requests", self.f.commands())
         self.assertIn("the page is now https://example.com/home ('Home')", out)
@@ -416,6 +489,309 @@ class Login(unittest.TestCase):
         rc, out = self.f.run()
         self.assertEqual(rc, 1)
         self.assertIn("not on this computer", out)
+
+
+class Interrupted(unittest.TestCase):
+    """A run that stops after the password went into the page takes it off the page before it exits."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.f = Fake(pathlib.Path(self.tmp.name))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    assertNoSecret = Login.assertNoSecret
+
+    def interrupt(self, **page):
+        self.f.page(**page)
+        rc, out = self.f.run("--user", "e4", "--password", "e6")
+        self.assertEqual(rc, 1, out)
+        self.assertNoSecret(out)
+        self.assertIn("requests", self.f.commands())   # the usual cleanup ran too
+        return out, self.f.page_state(), self.f.uses()[-1]
+
+    def test_a_signal_after_the_fill_clears_the_password_fields(self):
+        out, page, use = self.interrupt(after="stay", signal_on="submit")
+        self.assertEqual(page["value"], "")
+        self.assertFalse(page.get("closed"))
+        self.assertIn("so its password fields were cleared", out)
+        self.assertEqual((use["result"], use["cleared"]), ("terminated", "fields"))
+
+    def test_a_signal_during_the_fill_closes_the_tab_at_once(self):
+        out, page, use = self.interrupt(signal_on="fill-secret")
+        self.assertTrue(page.get("closed"))
+        self.assertNotIn("run-code", self.f.commands())   # a fill cut short could land after the clearing
+        self.assertIn("so the tab was closed", out)
+        self.assertEqual((use["result"], use["cleared"]), ("terminated", "tab closed"))
+
+    def test_a_fill_that_failed_after_filling_is_cleared(self):
+        out, page, use = self.interrupt(after="stay", fill_partly=True)
+        self.assertEqual(page["value"], "")
+        self.assertIn("filling the password failed", out)
+        self.assertEqual((use["result"], use["cleared"]), ("stopped", "fields"))
+
+    def test_a_password_that_survives_clearing_closes_the_tab(self):
+        out, page, use = self.interrupt(after="stuck", signal_on="submit")
+        self.assertTrue(page.get("closed"))
+        self.assertEqual(use["cleared"], "tab closed")
+
+    def test_a_page_that_cannot_be_checked_is_closed(self):
+        out, page, use = self.interrupt(after="stay", signal_on="submit", snapshot_fails=True)
+        self.assertTrue(page.get("closed"))
+        self.assertEqual(use["cleared"], "tab closed")
+
+    def test_a_tab_that_will_not_close_closes_the_browser(self):
+        out, page, use = self.interrupt(after="stuck", signal_on="submit", tab_close_fails=True)
+        self.assertTrue(page.get("browser_closed"))
+        self.assertIn("the browser was closed, which signed it out", out)
+        self.assertEqual(use["cleared"], "browser closed")
+
+    def test_a_browser_that_cannot_be_closed_is_reported(self):
+        out, page, use = self.interrupt(after="stuck", signal_on="submit", tab_close_fails=True, close_fails=True)
+        self.assertIn("do not read the page; ask the user to run playwright-cli close", out)
+        self.assertEqual(use["cleared"], "failed")
+
+    def test_a_signal_before_the_password_leaves_the_page_alone(self):
+        out, page, use = self.interrupt(signal_on="fill")   # while the username goes in
+        self.assertNotIn("fill-secret", self.f.commands())
+        self.assertFalse({"run-code", "tab-close", "close"} & set(self.f.commands()))
+        self.assertEqual(use["result"], "terminated")
+        self.assertNotIn("cleared", use)
+
+
+class Settle(unittest.TestCase):
+    """After submitting, a check of the page that fails never counts as the password gone."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.f = Fake(pathlib.Path(self.tmp.name))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    assertNoSecret = Login.assertNoSecret
+
+    def test_a_snapshot_that_keeps_failing_closes_the_tab(self):
+        self.f.page(after="stay", snapshot_fails=True)
+        rc, out = self.f.run("--password", "e6")
+        self.assertEqual(rc, 1, out)
+        self.assertNoSecret(out)
+        self.assertTrue(self.f.page_state().get("closed"))
+        self.assertIn("the page could not be checked for the password", out)
+        self.assertEqual(self.f.uses()[-1]["cleared"], "tab closed")
+
+    def test_a_snapshot_that_fails_once_is_tried_again(self):
+        self.f.page(after="stay", snapshot_fails=1)   # a navigation, say: the next check sees the password
+        rc, out = self.f.run("--password", "e6")
+        self.assertEqual(rc, 0, out)
+        self.assertNoSecret(out)
+        self.assertEqual(self.f.page_state()["value"], "")
+        self.assertIn("its password fields were cleared", out)
+        self.assertEqual(self.f.uses()[-1]["cleared"], "fields")
+
+    def test_an_address_that_cannot_be_read_closes_the_tab(self):
+        self.f.page(after="url", href_fails=True)   # the password went into the address, which cannot be read
+        rc, out = self.f.run("--password", "e6")
+        self.assertEqual(rc, 1, out)
+        self.assertNoSecret(out)
+        self.assertTrue(self.f.page_state().get("closed"))
+        self.assertIn("could not be checked", out)
+
+    def test_a_tab_that_will_not_close_closes_the_browser(self):
+        self.f.page(after="stuck", tab_close_fails=True)
+        rc, out = self.f.run("--password", "e6")
+        self.assertEqual(rc, 1, out)
+        self.assertNoSecret(out)
+        self.assertTrue(self.f.page_state().get("browser_closed"))
+        self.assertIn("the password stayed on the page after its password fields were cleared", out)
+        self.assertEqual(self.f.uses()[-1]["cleared"], "browser closed")
+
+
+MOVED = {"url": "https://other.example/login", "mark": None, "refs_stale": True}   # another page took its place
+
+
+class Binding(unittest.TestCase):
+    """The password goes only into the field the helper checked: a page that changed while the login was fetched
+    gets nothing."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.f = Fake(pathlib.Path(self.tmp.name))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    assertNoSecret = Login.assertNoSecret
+
+    def changed(self, then_page, *args):
+        self.f.client(login="alice", password=SECRET, then_page=then_page)
+        rc, out = self.f.run(*(args or ("--user", "e4", "--password", "e6")))
+        self.assertEqual(rc, 1, out)
+        self.assertNoSecret(out)
+        self.assertFalse({"fill", "fill-secret", "press", "click"} & set(self.f.commands()), out)
+        self.assertEqual((self.f.page_state()["value"], self.f.page_state().get("user")), ("", None))
+        self.assertIn("nothing was filled", out)
+        self.assertNotIn("filled", self.f.uses()[-1])
+        return out
+
+    def test_the_password_goes_into_the_marked_field_only(self):
+        rc, out = self.f.run("--user", "e4", "--password", "e6")
+        self.assertEqual(rc, 0, out)
+        mark = self.f.page_state()["mark"]
+        self.assertRegex(mark, r"^[0-9a-f]{16}$")
+        fills = [c["args"] for c in self.f.cli_calls() if c["args"][0] == "fill-secret"]
+        self.assertEqual(fills, [["fill-secret", '[data-playwright-login="%s"]' % mark]])
+        self.f.page()
+        self.assertEqual(self.f.run("--password", "e6")[0], 0)
+        self.assertNotEqual(self.f.page_state()["mark"], mark)   # a new mark every run
+
+    def test_a_page_that_moved_to_another_site_gets_nothing(self):
+        out = self.changed(MOVED)
+        self.assertIn("the password field went away while waiting for the login", out)
+
+    def test_a_field_replaced_on_the_same_page_gets_nothing(self):
+        self.changed({"mark": None})
+
+    def test_a_form_pointed_elsewhere_gets_nothing(self):
+        out = self.changed({"action": "http://other.example/collect?token=abc"})
+        self.assertIn("the form changed to send the password to http://other.example/collect, which is not https", out)
+        self.assertNotIn("token=abc", out)
+
+    def test_the_same_field_after_its_page_changed_its_address(self):   # history.pushState: the same page
+        self.f.client(login="alice", password=SECRET, then_page={"url": "https://example.com/login?step=2"})
+        rc, out = self.f.run("--password", "e6")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("fill-secret", self.f.commands())
+
+    def test_a_field_in_a_frame_is_filled_through_its_ref(self):
+        self.f.page(depth=1)
+        rc, out = self.f.run("--password", "f2e6")
+        self.assertEqual(rc, 0, out)
+        self.assertIn(["fill-secret", "f2e6"], [c["args"] for c in self.f.cli_calls()])
+
+    def test_a_frame_that_changed_gets_nothing(self):
+        self.f.page(depth=1)
+        self.changed({"mark": None, "refs_stale": True}, "--password", "f2e6")
+
+    def test_a_field_in_a_frame_needs_its_ref(self):
+        self.f.page(depth=1)
+        rc, out = self.f.run()   # the default target, input[type=password], is no ref
+        self.assertEqual(rc, 1, out)
+        self.assertIn("is in a frame within the page: pass the field's ref", out)
+        self.assertEqual(self.f.kpxc_runs(), [])
+
+    def test_the_username_page_is_bound_too(self):
+        self.f.page(type="email", fields=0, after="password")
+        self.f.client(login="alice", password=SECRET, then_page=MOVED)
+        rc, out = self.f.run("--username-only", "--user", "e3")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("the username field went away", out)
+        self.assertNotIn("fill", self.f.commands())
+        self.assertNotIn("user", self.f.page_state())
+
+
+class Hold(unittest.TestCase):
+    """A sign-in holds the session's browser from its first look at the page to its last, so no other command reads
+    the page meanwhile; --scrub frees the browser after a sign-in that was killed."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.f = Fake(pathlib.Path(self.tmp.name))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_every_command_of_a_sign_in_carries_the_token_and_the_hold_ends_with_it(self):
+        rc, out = self.f.run("--user", "e4", "--password", "e6")
+        self.assertEqual(rc, 0, out)
+        calls = self.f.cli_calls()
+        self.assertEqual(calls[0]["args"][:2], ["--raw", "eval"])   # held from its first look at the page
+        self.assertTrue(all(c["held"] and c["token"] == c["held"] for c in calls), calls)
+        self.assertFalse(self.f.marker().exists())
+
+    def test_a_held_browser_is_refused_before_anything_is_asked(self):
+        self.f.hold(pid=dead_pid())
+        rc, out = self.f.run("--password", "e6")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("a sign-in already holds this session's browser", out)
+        self.assertIn("run playwright-login --scrub", out)
+        self.assertEqual((self.f.cli_calls(), self.f.kpxc_runs()), ([], []))
+        self.assertEqual(self.f.marker().read_text().splitlines()[0], "t0k3n")   # left alone
+
+    def test_a_refusal_ends_the_hold(self):
+        self.f.page(url="http://example.com/login")
+        rc, out = self.f.run("--password", "e6")
+        self.assertEqual(rc, 1, out)
+        self.assertFalse(self.f.marker().exists())
+
+    def test_a_page_that_could_not_be_cleaned_stays_held(self):
+        self.f.page(after="stuck", signal_on="submit", tab_close_fails=True, close_fails=True)
+        rc, out = self.f.run("--password", "e6")
+        self.assertEqual(rc, 1, out)
+        self.assertTrue(self.f.marker().exists())
+        self.assertEqual(stat.S_IMODE(self.f.marker().stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.f.marker().parent.stat().st_mode), 0o700)
+
+    def test_a_killed_sign_in_stays_held_until_scrubbed(self):
+        self.f.client(login="alice", password=SECRET, hang=True)   # KeePassXC's dialog left open
+        p = self.f.start("--password", "e6")
+        self.f.wait_for_keepassxc()
+        p.kill()
+        p.communicate(timeout=30)
+        token = self.f.marker().read_text().splitlines()[0]
+        before, during = self.f.outdir / "unrelated.png", self.f.outdir / "page-9.yml"
+        os.utime(before, (time.time() - 3600,) * 2)
+        during.write_text("written while the sign-in held the browser")
+        (self.f.state / "cli-calls.jsonl").unlink()
+        rc, out = self.f.run("--scrub")
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(self.f.page_state().get("closed"))
+        self.assertIn("requests", self.f.commands())
+        self.assertEqual((before.exists(), during.exists()), (True, False))
+        self.assertFalse(self.f.marker().exists())
+        self.assertTrue(all(c["token"] == token for c in self.f.cli_calls()))
+        self.assertIn("closed the tab a cut-short sign-in left", out)
+        self.assertIn("deleted 1 file", out)
+        use = self.f.uses()[-1]
+        self.assertEqual((use["mode"], use["result"], use["cleared"]), ("scrub", "ok", "tab closed"))
+
+    def test_scrub_waits_for_a_sign_in_that_is_still_running(self):
+        self.f.client(login="alice", password=SECRET, hang=True)
+        p = self.f.start("--password", "e6")
+        self.f.wait_for_keepassxc()
+        rc, out = self.f.run("--scrub")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("still signing in", out)
+        self.assertTrue(self.f.marker().exists())
+        self.assertNotIn("tab-close", self.f.commands())
+        p.send_signal(signal.SIGTERM)   # unlike a kill, a signal lets the sign-in end its own hold
+        p.communicate(timeout=30)
+        self.assertFalse(self.f.marker().exists())
+
+    def test_scrub_with_nothing_held(self):
+        rc, out = self.f.run("--scrub")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("nothing to do", out)
+        self.assertEqual(self.f.cli_calls(), [])
+
+    def test_scrub_that_cannot_close_keeps_the_browser_held(self):
+        self.f.hold(pid=dead_pid())
+        self.f.page(tab_close_fails=True, close_fails=True)
+        rc, out = self.f.run("--scrub")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("the browser stays blocked", out)
+        self.assertTrue(self.f.marker().exists())
+
+    def test_scrub_uses_the_browser_the_sign_in_used(self):
+        self.f.hold(pid=dead_pid(), browser="alpha")
+        rc, out = self.f.run("--scrub")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual({c["session"] for c in self.f.cli_calls()}, {"alpha"})
+
+    def test_scrub_takes_no_other_options(self):
+        for args in (("--scrub", "-s", "alpha"), ("--scrub", "--user", "e4"), ("--scrub", "--passkey")):
+            self.assertEqual(self.f.run(*args)[0], 2, args)
 
 
 SIG = "c2lnbmF0dXJl-" + "Zm9v" * 6     # the answer's signature: never printed, never an argument
@@ -668,6 +1044,8 @@ class UseLog(unittest.TestCase):
         use = self.only_use()
         self.assertEqual((use["result"], use["reason"], use["asked"]), ("terminated", "ended by SIGTERM", "login"))
         self.assertNotIn("login", use)
+        self.assertNotIn("cleared", use)   # nothing was filled, so the page was left alone
+        self.assertFalse({"fill-secret", "run-code", "tab-close", "close"} & set(self.f.commands()))
 
 
 class Source(unittest.TestCase):
@@ -757,7 +1135,8 @@ class Dialog(unittest.TestCase):
         self.assertNoSecret(out)
         calls = [(c["args"], c["stdin"]) for c in self.f.cli_calls()]
         self.assertIn((["--raw", "fill", "e4", "bob"], ""), calls)
-        self.assertEqual([c for c in calls if c[0][0] == "fill-secret"], [(["fill-secret", "e6"], SECRET + "\n")])
+        marked = '[data-playwright-login="%s"]' % self.f.page_state()["mark"]
+        self.assertEqual([c for c in calls if c[0][0] == "fill-secret"], [(["fill-secret", marked], SECRET + "\n")])
         self.assertIn("requests", self.f.commands())
         self.assertIn("the page is now https://example.com/home ('Home')", out)
         self.assertEqual(self.f.kpxc_runs(), [])
@@ -768,6 +1147,14 @@ class Dialog(unittest.TestCase):
         self.assertNotIn("example.com", script)   # the page's host is an argument, never AppleScript
         self.assertTrue(prompt.startswith("Password for bob at example.com\n"), prompt)
         self.assertEqual(limit, "30")
+
+    def test_a_page_that_moved_while_the_user_typed_gets_nothing(self):
+        self.f.dialog(stdout=SECRET + "\n", then_page=MOVED)
+        rc, out = self.f.run("--password", "e6", "--as", "bob")
+        self.assertEqual(rc, 1, out)
+        self.assertNoSecret(out)
+        self.assertIn("nothing was filled", out)
+        self.assertNotIn("fill-secret", self.f.commands())
 
     def test_the_log_says_the_user_was_asked(self):
         self.f.run("--password", "e6", "--as", "bob")

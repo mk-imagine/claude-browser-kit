@@ -92,6 +92,24 @@ case $agent in
   proxy|net) die "--pw-agent cannot be '$agent', which would name this session's own $agent." ;;
   *[!a-z0-9]*|?????????*) die "--pw-agent must be 1 to 8 lowercase letters or digits, not '$agent'." ;;
 esac
+
+# A sign-in holds the session's browser while playwright-login works on it:
+# it writes this marker before it asks for the password, and removes it once
+# the password is off the page. Only its own calls, which carry the marker's
+# first line in PW_LOGIN_TOKEN, get through, so nothing reads the page while
+# the password is in it. An agent's browser (--pw-agent) is never the one
+# signed in. A marker left by a sign-in that was killed keeps the browser
+# blocked until playwright-login --scrub has closed what it left. An unreadable
+# or empty marker blocks too.
+marker=${XDG_STATE_HOME:-$HOME/.local/state}/playwright-login/active/$sid
+if [ -z "$agent" ] && [ -e "$marker" ]; then
+  token=$(head -n 1 "$marker" 2>/dev/null || true)
+  if [ -z "$token" ] || [ "$token" != "${PW_LOGIN_TOKEN:-}" ]; then
+    printf '%s\n' "playwright-cli: a sign-in holds this session's browser, so nothing may use it now. If playwright-login is still running, wait for it to finish. If not, a sign-in was cut short and the password may still be on the page: run playwright-login --scrub, then try again." >&2
+    exit 1
+  fi
+fi
+
 name="pw-$sid-$hash${agent:+-$agent}"
 proxy="$name-proxy"
 net="$name-net"

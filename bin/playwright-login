@@ -42,6 +42,13 @@ the user types into a dialog.
     playwright-login --status
         Without any dialog: which password source is set, and is it ready?
 
+    playwright-login --scrub
+        After a sign-in that was killed before it could take the password off
+        the page: close the tab it left (or, if that fails, the browser), clear
+        the network log, and delete what the browser wrote to the output folder
+        since the sign-in began. Until then, playwright-cli refuses every
+        command on this session's browser. Refuses while a sign-in still runs.
+
 KeePassXC asks the user to allow every login unless they ticked "Remember".
 The password never reaches Claude:
 
@@ -56,12 +63,36 @@ The password never reaches Claude:
   sandbox, as it does when sandbox.excludedCommands lists it.
 - The password goes into the browser on stdin, through `playwright-cli
   fill-secret`, so it is on no command line.
+- It goes only into the field the helper checked. The helper marks that field
+  with a random attribute and fills it through a selector for the mark, which
+  matches nothing once that field or its page is gone; in a frame within the
+  page, which only a snapshot ref reaches, it fills through that ref, which the
+  browser ties to the frame's document. Right before the fill it checks the
+  field again, so a page that changed while the password was fetched (moved to
+  another site, replaced the field, or pointed its form elsewhere) stops the
+  run with nothing filled.
 - Then: snapshots show password fields in plain text, the network log keeps
   the login request's body, and some actions save a snapshot to the output
   folder. So after submitting, the helper waits for the page to drop the
   password (clearing it from every password field if it stays, closing the tab
   as a last resort, or if the page put it in its address), clears the network
-  log, and deletes every file in the output folder that contains it.
+  log, and deletes every file in the output folder that contains it. A check
+  of the page that fails counts as the password still there, never as gone.
+- A run that stops between the fill and that point, for any reason, a signal
+  included, takes the password off the page before it exits: it clears the
+  password fields if that is enough, else closes the tab, else the browser. A
+  fill that was cut short may still land, so then it closes the tab at once.
+- From its first look at the page to its last, a sign-in holds the session's
+  browser: it writes a marker, ~/.local/state/playwright-login/active/<session
+  id> (under $XDG_STATE_HOME when set; mode 600), whose first line is a random
+  token, and the playwright-cli shim refuses every command on that browser
+  that does not carry the token in PW_LOGIN_TOKEN, as only this helper's own
+  do. So no other command reads the page while the password is in it, or
+  takes a snapshot between the last check of the field and the fill. The
+  marker goes once the password is off the page; a run that could not get it
+  off, or was killed outright, leaves it, and the browser stays blocked until
+  playwright-login --scrub (or the end of the session). This guards against
+  mistakes and races, not against a Claude that sets out to read the token.
 
 A passkey request reaches this helper because the browser image holds every
 page's passkey request for it (unhandled, such a request freezes the page in a
@@ -76,7 +107,8 @@ Every run appends one line of JSON to a use log, ~/.local/state/playwright-login
 uses.jsonl (under $XDG_STATE_HOME when set; mode 600): when, which mode, the
 Claude Code session and project, the page (without its query and fragment, which
 can carry tokens), what was asked for (KeePassXC, or the user in a dialog), which
-login it returned, what went into the page, where the page ended up, and the result or the reason it
+login it returned, what went into the page, where the page ended up, what the helper had to do to take the
+password off the page (cleared: fields, tab closed, browser closed, or failed), and the result or the reason it
 stopped. "ok" means the helper finished its steps, not that the site accepted
 the login: where the page ended up says that. Never a password or a passkey answer: the line is redacted like every
 other output. A run that cannot open the log does not start, and a run ended by
@@ -95,6 +127,8 @@ import html
 import json
 import os
 import pathlib
+import re
+import secrets
 import signal
 import struct
 import subprocess
@@ -116,9 +150,11 @@ SOURCES = ("keepassxc", "dialog")
 OSASCRIPT = os.environ.get("PLAYWRIGHT_LOGIN_OSASCRIPT", "/usr/bin/osascript")
 STATE = pathlib.Path(os.environ.get("XDG_STATE_HOME") or pathlib.Path.home() / ".local" / "state") / "playwright-login"
 USES = STATE / "uses.jsonl"
+ACTIVE = STATE / "active"   # the marker of each session whose browser a sign-in holds (see hold_browser)
 DIALOG_TIMEOUT = int(os.environ.get("PLAYWRIGHT_LOGIN_TIMEOUT", "300"))   # time to answer either dialog
 SETTLE = float(os.environ.get("PLAYWRIGHT_LOGIN_SETTLE", "10"))         # time for the page to drop the password
 PASSKEY_WAIT = float(os.environ.get("PLAYWRIGHT_LOGIN_PASSKEY_WAIT", "10"))   # time for the page to ask, once pressed
+CLEANUP_TIMEOUT = 30   # seconds for each browser command that takes the password off the page
 MAX_FRAME = 1 << 20
 
 # Keep identical to the second smoke step of dev-infra's build-playwright-kpxc.yml.
@@ -126,8 +162,13 @@ CLIENT_FLAGS = ["--init", "--network", "none", "--cap-drop=ALL", "--security-opt
                 "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,size=16m", "--memory", "128m",
                 "--pids-limit", "64"]
 
-INSPECT = ("el => JSON.stringify({type: el.type || '', url: el.ownerDocument.location.href,"
-           " form: !!el.form, action: el.form ? el.form.action : ''})")
+# The field a target names, as JSON: its type, its page, its form, how many frames down it is, and the mark the
+# helper put on it, if any. {mark} is where inspect_field() marks it.
+FIELD = ("el => {{ {mark}let depth = 0;"
+         " for (let w = el.ownerDocument.defaultView; w !== w.top; w = w.parent) depth++;"
+         " return JSON.stringify({{type: el.type || '', url: el.ownerDocument.location.href, form: !!el.form,"
+         " action: el.form ? el.form.action : '', depth, mark: el.getAttribute('data-playwright-login')}}); }}")
+REF = re.compile(r"(f\d+)?e\d+")   # a snapshot ref, such as e12 or, in a frame, f2e7
 # The passkey request the page is holding (see the browser image's pw-passkey.js), and the page's own origin.
 PENDING = ("JSON.stringify({held: window.__pwPasskey ? window.__pwPasskey.pending() : 'none',"
            " origin: location.origin, href: location.href})")
@@ -146,9 +187,14 @@ class Terminated(Exception):
     """A signal asked this run to end."""
 
 
-def on_signal(signum, frame):
+def quiet_signals():
+    """From here on, a signal cannot cut the run short: for cleanup that must finish."""
     for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
-        signal.signal(s, signal.SIG_IGN)   # only once, so the cleanup this unwinds into can finish
+        signal.signal(s, signal.SIG_IGN)
+
+
+def on_signal(signum, frame):
+    quiet_signals()   # only once, so the cleanup this unwinds into can finish
     raise Terminated(signal.Signals(signum).name)
 
 
@@ -424,8 +470,12 @@ def fetch_login(url, username, source):
 class Browser:
     """This session's browser, through the playwright-cli shim next to this script."""
 
-    def cli(self, *args, stdin=None, check=True):
-        p = subprocess.run([str(SHIM), *args], input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    def cli(self, *args, stdin=None, check=True, timeout=None):
+        try:
+            p = subprocess.run([str(SHIM), *args], input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               timeout=timeout)
+        except subprocess.TimeoutExpired:
+            p = subprocess.CompletedProcess([str(SHIM), *args], 124, b"", f"no answer in {timeout}s".encode())
         if check and p.returncode != 0:
             raise Stop(f"playwright-cli {args[0] if args[0] != '--raw' else args[1]} failed: "
                        + (p.stdout + p.stderr).decode(errors="replace").strip()[-300:])
@@ -468,6 +518,148 @@ def keepassxc_login(url, username):
     return RECORD["login"], secret
 
 
+def inspect_field(b, target, nonce):
+    """The field target names, which this marks with nonce, so that the fill goes to this field and no other."""
+    return b.eval_json(FIELD.format(mark=f"el.setAttribute('data-playwright-login', '{nonce}'); "), target)
+
+
+def bound_target(target, field, nonce):
+    """Where the fill goes: the marked field itself. On the page's own frame, a selector for the mark, which
+    matches nothing once that field or its page is gone. In a frame within the page, which only a snapshot ref
+    reaches, that ref, which the browser ties to the frame's document."""
+    if field["depth"] == 0:
+        return f'[data-playwright-login="{nonce}"]'
+    if not REF.fullmatch(target):
+        raise Stop(f"{target} is in a frame within the page: pass the field's ref from the snapshot instead")
+    return target
+
+
+def recheck(b, target, nonce, url, what):
+    """Right before the fill: is the marked field still there, on the origin the login was fetched for, in a form
+    that sends it over https? If not, stop with nothing filled."""
+    p = b.cli("--raw", "eval", FIELD.format(mark=""), target, check=False)
+    try:
+        now = json.loads(json.loads(p.stdout.decode().strip())) if p.returncode == 0 else {}
+    except ValueError:
+        now = {}
+    if not isinstance(now, dict) or now.get("mark") != nonce:
+        raise Stop(f"the {what} field went away while waiting for the login: the page changed, so nothing was "
+                   "filled. Take a new snapshot to see where the page is, then run playwright-login again")
+    was, is_ = urlsplit(url), urlsplit(now["url"])
+    if (is_.scheme, is_.netloc) != (was.scheme, was.netloc):
+        raise Stop(f"the page moved from {was.scheme}://{was.netloc} to {is_.scheme}://{is_.netloc} while waiting "
+                   "for the login, so nothing was filled. Take a new snapshot, then run playwright-login again")
+    if now["form"] and urlsplit(now["action"]).scheme not in ("https", "javascript"):
+        raise Stop(f"refusing: while waiting for the login, the form changed to send the {what} to "
+                   f"{page_address(now['action'])}, which is not https; nothing was filled")
+
+
+def marker_path():
+    sid = os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", sid):   # the shim's own rule
+        raise Stop("CLAUDE_CODE_SESSION_ID is missing or malformed, so there is no session browser to sign in")
+    return ACTIVE / sid
+
+
+def hold_browser(browser):
+    """Until release_browser(), make the playwright-cli shim refuse every command on this session's browser but
+    this run's own: a marker whose first line is a random token, which this run's calls carry in PW_LOGIN_TOKEN.
+    Stops if a sign-in already holds the browser, running or cut short."""
+    path = marker_path()
+    ACTIVE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    token = secrets.token_hex(16)
+    try:
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        raise Stop("a sign-in already holds this session's browser: if playwright-login is still running, wait for "
+                   "it to finish; if not, a sign-in was cut short, so run playwright-login --scrub, then try "
+                   "again") from None
+    with os.fdopen(fd, "w") as f:
+        f.write(f"{token}\npid={os.getpid()}\nbrowser={browser or ''}\nroot={project_root()}\n"
+                f"created={time.time()}\n")
+    os.environ["PW_LOGIN_TOKEN"] = token
+    return path
+
+
+def release_browser(path):
+    os.environ.pop("PW_LOGIN_TOKEN", None)
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def read_marker(path):
+    """The marker's fields, its first line as "token"; None if there is no marker."""
+    try:
+        lines = path.read_text().splitlines()
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        raise Stop(f"cannot read {path} ({e}); ask the user to check it") from None
+    info = dict(ln.split("=", 1) for ln in lines[1:] if "=" in ln)
+    info["token"] = lines[0] if lines else ""
+    return info
+
+
+def still_running(pid):
+    """Is pid a playwright-login that is still running?"""
+    try:
+        os.kill(int(pid), 0)
+    except (ValueError, TypeError, OSError):
+        return False
+    ps = subprocess.run(["ps", "-o", "command=", "-p", str(int(pid))], stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL)
+    return "playwright-login" in ps.stdout.decode(errors="replace")
+
+
+def scrub(opts):
+    """Free this session's browser after a sign-in that was killed before it could take the password off the page.
+    Without the password there is no telling where it is, so this closes the tab the sign-in left (or, if that
+    fails, the browser) and deletes every file the browser wrote to the output folder since the sign-in began."""
+    RECORD["asked"] = "nothing"
+    path = marker_path()
+    info = read_marker(path)
+    if info is None:
+        say("no sign-in holds this session's browser; nothing to do")
+        return
+    if still_running(info.get("pid")):
+        raise Stop(f"playwright-login is still signing in (process {info['pid']}): wait for it to finish")
+    if os.path.isdir(info.get("root") or ""):
+        os.chdir(info["root"])   # the project, and so the browser, the sign-in used
+    if info.get("browser"):
+        os.environ["PLAYWRIGHT_CLI_SESSION"] = RECORD["browser"] = info["browser"]
+    RECORD["project"] = str(project_root())
+    os.environ["PW_LOGIN_TOKEN"] = info["token"]
+    b = Browser()
+    closed = close_page(b)
+    b.cli("--raw", "requests", "--clear", check=False, timeout=CLEANUP_TIMEOUT)
+    try:
+        since = float(info.get("created") or "") - 1
+    except ValueError:
+        since = 0   # no telling when it began, so every file goes
+    removed = 0
+    outdir = b.outdir()
+    if outdir.is_dir():
+        for f in outdir.rglob("*"):
+            try:
+                if f.is_file() and not f.is_symlink() and f.stat().st_mtime >= since:
+                    f.unlink()
+                    removed += 1
+            except OSError:
+                pass
+    RECORD["cleared"] = f"{closed} closed" if closed else "failed"
+    deleted = (f"; deleted {removed} file{'s' if removed != 1 else ''} the browser wrote to the output folder "
+               "since the sign-in began" if removed else "")
+    if not closed:
+        raise Stop("could not close the tab or the browser the cut-short sign-in left" + deleted + ", so the "
+                   "browser stays blocked: ask the user to end this Claude Code session, which removes it")
+    release_browser(path)
+    say(f"closed the {closed} a cut-short sign-in left" + (", which signed it out" if closed == "browser" else "")
+        + ", and cleared the network log" + deleted + "; the browser is free again"
+        + ("; open a new tab with playwright-cli tab-new" if closed == "tab" else ""))
+
+
 def submit(b, opts, field, target):
     """Submit the form holding target: through --submit's button, the form itself, or Enter."""
     if opts.submit:
@@ -483,33 +675,52 @@ def login(opts):
         raise Stop("the dialog asks only for the password: ask the user for their username and rerun with "
                    "--as <username>, or leave out --user if the page already has the username")
     b = Browser()
-    field = b.eval_json(INSPECT, opts.password)
-    url = field["url"]
-    RECORD["page"] = page_address(url)
-    if field["type"] != "password":
-        raise Stop(f"{opts.password} is not a password field (it is type={field['type']!r}); "
-                   "pass the password field's ref with --password")
-    if urlsplit(url).scheme != "https":
-        raise Stop(f"refusing to send a password to a page that is not https: {url}")
-    if field["form"] and urlsplit(field["action"]).scheme not in ("https", "javascript"):
-        raise Stop(f"refusing: the form would send the password to {field['action']}, which is not https")
-    say(f"login page {url}")
-    user, secret = fetch_login(url, opts.username, source)
-
+    held = hold_browser(opts.session)
+    # Where the password may be: "filling" once fill-secret starts (it may land after any check), "filled" once it
+    # returns, "stuck" once settle() could not get it off the page, None again once the page was found clean.
+    secret, exposed = None, None
     try:
+        nonce = secrets.token_hex(8)
+        field = inspect_field(b, opts.password, nonce)
+        url = field["url"]
+        RECORD["page"] = page_address(url)
+        if field["type"] != "password":
+            raise Stop(f"{opts.password} is not a password field (it is type={field['type']!r}); "
+                       "pass the password field's ref with --password")
+        if urlsplit(url).scheme != "https":
+            raise Stop(f"refusing to send a password to a page that is not https: {url}")
+        if field["form"] and urlsplit(field["action"]).scheme not in ("https", "javascript"):
+            raise Stop(f"refusing: the form would send the password to {field['action']}, which is not https")
+        target = bound_target(opts.password, field, nonce)
+        say(f"login page {url}")
+        user, secret = fetch_login(url, opts.username, source)
+        recheck(b, target, nonce, url, "password")
         if opts.user:
             b.cli("--raw", "fill", opts.user, user)
-        p = b.cli("fill-secret", opts.password, stdin=(secret + "\n").encode(), check=False)
-        if p.returncode != 0:
+        exposed = "filling"
+        p = b.cli("fill-secret", target, stdin=(secret + "\n").encode(), check=False)
+        exposed = "filled"
+        if p.returncode != 0:   # it may still have filled the field
             raise Stop("filling the password failed: " + (p.stdout + p.stderr).decode(errors="replace")[-300:])
         RECORD["filled"] = "username and password" if opts.user else "password"
-        p = submit(b, opts, field, opts.password)
+        p = submit(b, opts, field, target)
         say(f"filled the login {user!r} and submitted it")
         if p.returncode != 0:   # a navigation can end the command early, so look at the page regardless
             say("the submit step reported: " + (p.stdout + p.stderr).decode(errors="replace").strip()[-200:])
-        settle(b, secret)
+        why = settle(b, secret)
+        if why:
+            exposed = "stuck"
+            raise Stop(why)
+        exposed = None
+        landed(b)
     finally:
-        cleanup(b, secret)
+        quiet_signals()
+        if exposed:
+            take_off_page(b, secret, close_at_once=exposed in ("filling", "stuck"))
+        if secret:
+            cleanup(b, secret)
+        if RECORD.get("cleared") != "failed":   # else the browser stays held until --scrub
+            release_browser(held)
 
 
 def username_step(opts):
@@ -518,7 +729,8 @@ def username_step(opts):
     if source == "dialog" and not opts.username:
         raise Stop("with the dialog, the username comes from --as: ask the user for it, then rerun with --as")
     b = Browser()
-    field = b.eval_json(INSPECT, opts.user)
+    nonce = secrets.token_hex(8)
+    field = inspect_field(b, opts.user, nonce)
     url = field["url"]
     RECORD["page"] = page_address(url)
     if field["type"] == "password":
@@ -527,6 +739,7 @@ def username_step(opts):
         raise Stop(f"refusing to ask KeePassXC for a login for a page that is not https: {url}")
     if field["form"] and urlsplit(field["action"]).scheme not in ("https", "javascript"):
         raise Stop(f"refusing: the form would send the username to {field['action']}, which is not https")
+    target = bound_target(opts.user, field, nonce)
     say(f"username page {url}")
     if source == "dialog":
         user = RECORD["login"] = opts.username
@@ -536,9 +749,10 @@ def username_step(opts):
         del secret   # only the username goes into this page; the password stays redacted
     if not user:
         raise Stop("the login KeePassXC holds for this site has no username")
-    b.cli("--raw", "fill", opts.user, user)
+    recheck(b, target, nonce, url, "username")
+    b.cli("--raw", "fill", target, user)
     RECORD["filled"] = "username"
-    p = submit(b, opts, field, opts.user)
+    p = submit(b, opts, field, target)
     say(f"filled the username {user!r} and submitted it")
     if p.returncode != 0:   # a navigation can end the command early, so look at the page regardless
         say("the submit step reported: " + (p.stdout + p.stderr).decode(errors="replace").strip()[-200:])
@@ -557,31 +771,93 @@ def username_step(opts):
         say("no password field yet: take a snapshot to see the next step")
 
 
+NOT_CLEAN = {"address": "the site put the password in the page's address",
+             "page": "the password stayed on the page after its password fields were cleared",
+             "unknown": "the page could not be checked for the password"}
+
+
 def settle(b, secret):
-    """Wait for the page to drop the password, then take it off the page if it has not."""
+    """Wait for the page to drop the password, and clear its password fields if it does not. Returns None once the
+    page was checked and found clean, else why it was not, for the caller to close it. A check that fails is
+    never taken as clean: it is tried again until the time is up."""
     deadline = time.monotonic() + SETTLE
     while True:
         time.sleep(1)
-        if holds(b.cli("--raw", "eval", "location.href", check=False).stdout, secret):
-            b.cli("--raw", "tab-close", check=False)
-            raise Stop("the site put the password in the page's address, so the tab was closed; "
-                       "open a new one with playwright-cli tab-new")
-        if not holds(b.cli("--raw", "snapshot", check=False).stdout, secret):
+        state = page_check(b, secret)
+        if state in ("clean", "address") or time.monotonic() >= deadline:
             break
-        if time.monotonic() >= deadline:
-            b.cli("--raw", "run-code", CLEAR, check=False)
-            if holds(b.cli("--raw", "snapshot", check=False).stdout, secret):
-                b.cli("--raw", "tab-close", check=False)
-                raise Stop("the password stayed on the page after clearing its password fields, so the tab "
-                           "was closed; open a new one with playwright-cli tab-new")
-            say(f"the page still held the password after {SETTLE:.0f}s, so its password fields were cleared")
-            break
+    if state == "address":
+        return NOT_CLEAN[state]
+    if state != "clean":
+        b.cli("--raw", "run-code", CLEAR, check=False, timeout=CLEANUP_TIMEOUT)
+        after = page_check(b, secret)
+        if after != "clean":
+            return NOT_CLEAN[after]
+        RECORD["cleared"] = "fields"
+        say(f"the page still held the password after {SETTLE:.0f}s, so its password fields were cleared"
+            if state == "page" else
+            f"the page could not be checked for {SETTLE:.0f}s, so its password fields were cleared to be safe")
+    return None
+
+
+def landed(b):
+    """Report where the page ended up."""
     now = b.eval_json(PAGE_NOW)
     RECORD["landed"] = page_address(now["url"])
     say(f"the page is now {now['url']} ({now['title']!r})")
     if now["fields"]:
         say("a password field is still on the page: the login may have failed or need another step; "
             "take a snapshot to see")
+
+
+def page_check(b, secret):
+    """Where the browser's current page holds the password: "clean", "address", "page" (a field or its text), or
+    "unknown" when the browser could not be asked. Unknown is never taken as clean."""
+    href = b.cli("--raw", "eval", "location.href", check=False, timeout=CLEANUP_TIMEOUT)
+    if href.returncode != 0:
+        return "unknown"
+    if holds(href.stdout, secret):
+        return "address"
+    snap = b.cli("--raw", "snapshot", check=False, timeout=CLEANUP_TIMEOUT)
+    if snap.returncode != 0:
+        return "unknown"
+    return "page" if holds(snap.stdout, secret) else "clean"
+
+
+def close_page(b):
+    """Close the browser's current tab or, if that fails, the whole browser: "tab", "browser", or None."""
+    if b.cli("--raw", "tab-close", check=False, timeout=CLEANUP_TIMEOUT).returncode == 0:
+        return "tab"
+    if b.cli("--raw", "close", check=False, timeout=CLEANUP_TIMEOUT).returncode == 0:
+        return "browser"
+    return None
+
+
+def take_off_page(b, secret, close_at_once):
+    """For a run that stopped after the password went into the page and before the page was found clean: clear
+    the password fields if that is enough, else close the tab, else the browser. close_at_once: for a fill cut
+    short, which may land after any check, and for a page settle() could not get the password off."""
+    if not close_at_once:
+        state = page_check(b, secret)
+        if state == "clean":
+            return
+        if state == "page":
+            b.cli("--raw", "run-code", CLEAR, check=False, timeout=CLEANUP_TIMEOUT)
+            if page_check(b, secret) == "clean":
+                RECORD["cleared"] = "fields"
+                say("the password was still on the page, so its password fields were cleared")
+                return
+    closed = close_page(b)
+    RECORD["cleared"] = f"{closed} closed" if closed else "failed"
+    if closed == "tab":
+        say("the password could still be on the page, so the tab was closed; open a new one with playwright-cli "
+            "tab-new")
+    elif closed == "browser":
+        say("the password could still be on the page and the tab would not close, so the browser was closed, "
+            "which signed it out; open it again with playwright-cli open")
+    else:
+        say("the password could still be on the page, and the browser could not be closed: do not read the page; "
+            "ask the user to run playwright-cli close")
 
 
 def cleanup(b, secret):
@@ -693,6 +969,8 @@ def main(argv=None):
                       help="answer the passkey request the page is waiting on, once its passkey button was pressed")
     mode.add_argument("--username-only", action="store_true",
                       help="fill only the username field (--user), for a site that asks for the password next")
+    mode.add_argument("--scrub", action="store_true",
+                      help="free the browser after a sign-in that was killed: close what it left on the page")
     ap.add_argument("--user", metavar="TARGET", help="the username field (a snapshot ref or selector)")
     ap.add_argument("--password", metavar="TARGET", default="input[type=password]",
                     help="the password field (default: input[type=password])")
@@ -707,11 +985,14 @@ def main(argv=None):
         ap.error("--source takes no other options")
     if opts.username_only and (not opts.user or opts.password != "input[type=password]"):
         ap.error("--username-only needs --user and takes no --password: it fills only the username field")
+    if opts.scrub and (opts.session or opts.user or opts.submit or opts.username
+                       or opts.password != "input[type=password]"):
+        ap.error("--scrub takes no other options: the cut-short sign-in's marker names its browser")
 
     started = time.monotonic()
     RECORD.update(time=datetime.now().astimezone().isoformat(timespec="seconds"),
                   mode=("source" if opts.source else "connect" if opts.connect else "status" if opts.status
-                        else "passkey" if opts.passkey
+                        else "passkey" if opts.passkey else "scrub" if opts.scrub
                         else "username" if opts.username_only else "login"),
                   result=None, session=os.environ.get("CLAUDE_CODE_SESSION_ID") or None, project=str(project_root()),
                   **({"browser": opts.session} if opts.session else {}))
@@ -736,6 +1017,8 @@ def main(argv=None):
             passkey()
         elif opts.username_only:
             username_step(opts)
+        elif opts.scrub:
+            scrub(opts)
         else:
             login(opts)
         RECORD["result"], code = "ok", 0

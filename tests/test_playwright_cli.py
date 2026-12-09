@@ -424,6 +424,50 @@ class Shim(unittest.TestCase):
         self.assertEqual(json.loads(p.stdout)["container"], f"{self.name}-aa26e492")
         self.assertEqual(json.loads(p.stdout)["argv"], ["pw-exec", "-s=web-aa26e492", "open", "https://example.com"])
 
+    def hold(self, text="t0k3n\npid=1\n", sid=SID, state=None):
+        """playwright-login's marker: a sign-in holds the session's browser."""
+        m = pathlib.Path(state or self.f.home / ".local/state") / "playwright-login/active" / sid
+        m.parent.mkdir(parents=True, exist_ok=True)
+        m.write_text(text)
+        return m
+
+    def assert_held(self, p):
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn("a sign-in holds this session's browser", p.stderr)
+        self.assertIn("run playwright-login --scrub", p.stderr)
+        self.assertEqual(self.f.calls(), [])   # not even docker info
+
+    def test_a_sign_in_holds_the_sessions_browser_for_its_own_calls(self):
+        self.hold()
+        self.assert_held(self.f.shim_run("snapshot"))
+        self.assert_held(self.f.shim_run("--raw", "eval", "1", env={"PW_LOGIN_TOKEN": "wrong"}))
+        p = self.f.shim_run("snapshot", env={"PW_LOGIN_TOKEN": "t0k3n"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = f"{self.f.project}/.playwright-cli/{SID}"
+        self.assertEqual(json.loads(p.stdout), {"container": self.name, "argv": ["pw-exec", "snapshot"],
+                                                "env": {"<workdir>": out}})   # the token goes no further
+
+    def test_an_empty_or_unreadable_marker_holds_it_too(self):
+        m = self.hold(text="")
+        self.assert_held(self.f.shim_run("snapshot", env={"PW_LOGIN_TOKEN": ""}))
+        m.unlink()
+        m.mkdir()
+        self.assert_held(self.f.shim_run("snapshot"))
+
+    def test_an_agents_browser_is_never_held(self):
+        self.hold()
+        p = self.f.shim_run("--pw-agent=ab12cd34", "snapshot")
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_another_sessions_marker_does_not_hold_this_one(self):
+        self.hold(sid="1111-2222")
+        self.assertEqual(self.f.shim_run("snapshot").returncode, 0)
+
+    def test_the_marker_is_under_xdg_state_home_when_set(self):
+        state = self.f.base / "xdg-state"
+        self.hold(state=state)
+        self.assert_held(self.f.shim_run("snapshot", env={"XDG_STATE_HOME": str(state)}))
+
     def test_home_is_refused(self):
         self.assert_refused(self.f.shim_run("open", cwd=self.f.home), "refusing to use")
 
@@ -574,6 +618,23 @@ class Hook(unittest.TestCase):
         self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "", ""))
         self.assertEqual(self.f.calls("rm"), [["rm", "-f", "aaa111"]])
         self.assertIn(["network", "rm", "net333"], self.f.calls("network"))
+
+    def test_the_sessions_sign_in_marker_goes_with_its_browser(self):
+        active = self.f.home / ".local/state/playwright-login/active"
+        active.mkdir(parents=True)
+        for sid in (SID, "1111-2222"):
+            (active / sid).write_text("t0k3n\n")
+        p = self.hook(json.dumps({"session_id": SID}))
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "", ""))
+        self.assertEqual(sorted(f.name for f in active.iterdir()), ["1111-2222"])
+
+    def test_the_marker_stays_when_docker_cannot_list_the_browser(self):
+        active = self.f.home / ".local/state/playwright-login/active"
+        active.mkdir(parents=True)
+        (active / SID).write_text("t0k3n\n")
+        self.f.set("ps_fails")
+        self.assertEqual(self.hook(json.dumps({"session_id": SID})).returncode, 0)
+        self.assertTrue((active / SID).exists())
 
     def test_docker_failure_exits_zero(self):
         for flag in ("ps_fails", "network_ls_fails"):
