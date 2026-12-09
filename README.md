@@ -113,6 +113,10 @@ Don't install this plugin next to your own copies of `playwright-cli`, `playwrig
 
 ## Maintaining
 
-- `tools/playwright-cli-sync` pulls the latest images, pins their digests in `playwright-cli/image.lock`, and regenerates `skills/playwright-cli/` from the CLI's own skill. Review the diff, bump `version` in `.claude-plugin/plugin.json`, and commit on a branch.
+- `tools/playwright-cli-sync` pulls the latest images, pins their digests in `playwright-cli/image.lock`, and regenerates `skills/playwright-cli/` from the CLI's own skill, with upstream's license and a notice of the changes. Review the diff, bump `version` in `.claude-plugin/plugin.json`, and commit on a branch.
 - Tests need only Python 3.9 and fake Docker, KeePassXC and dialog stand-ins: `python3 tests/test_playwright_cli.py`, `tests/test_playwright_guard.py`, `tests/test_playwright_login.py`.
 - `claude plugin validate .` checks the manifests.
+
+## License
+
+MIT; see [LICENSE](LICENSE). The one exception is `skills/playwright-cli/`, which is rewritten from the skill in Microsoft's [@playwright/cli](https://github.com/microsoft/playwright-cli) and stays under the Apache License 2.0: see the `LICENSE` and `NOTICE` in that folder.
