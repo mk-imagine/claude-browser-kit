@@ -104,8 +104,11 @@ state = pathlib.Path(os.environ["FAKE_STATE"])
 page = json.loads((state / "page.json").read_text())
 args = sys.argv[1:]
 stdin = sys.stdin.buffer.read().decode() if args and args[0] in ("fill-secret", "passkey-answer") else ""
+marker = pathlib.Path(os.environ["XDG_STATE_HOME"]) / "playwright-login/active" / os.environ["CLAUDE_CODE_SESSION_ID"]
+held = marker.read_text().splitlines()[0] if marker.is_file() else None   # the token a sign-in holds the browser by
 with open(state / "cli-calls.jsonl", "a") as f:
-    f.write(json.dumps({{"args": args, "stdin": stdin, "session": os.environ.get("PLAYWRIGHT_CLI_SESSION")}}) + "\n")
+    f.write(json.dumps({{"args": args, "stdin": stdin, "session": os.environ.get("PLAYWRIGHT_CLI_SESSION"),
+                        "token": os.environ.get("PW_LOGIN_TOKEN"), "held": held}}) + "\n")
 raw = args[0] == "--raw"
 cmd, rest = (args[1], args[2:]) if raw else (args[0], args[1:])
 import re
@@ -313,6 +316,27 @@ class Fake:
 
     def page_state(self):
         return json.loads((self.state / "page.json").read_text())
+
+    def marker(self):
+        return self.state_home / "playwright-login/active" / SID
+
+    def hold(self, pid, token="t0k3n", browser=""):
+        """A marker as a sign-in leaves it when it is killed."""
+        self.marker().parent.mkdir(parents=True, exist_ok=True)
+        self.marker().write_text(f"{token}\npid={pid}\nbrowser={browser}\nroot={self.project.resolve()}\n"
+                                 f"created={time.time()}\n")
+
+    def wait_for_keepassxc(self):
+        deadline = time.monotonic() + 30
+        while not self.kpxc_runs() and time.monotonic() < deadline:
+            time.sleep(0.2)
+        time.sleep(0.5)
+
+
+def dead_pid():
+    p = subprocess.Popen(["true"])
+    p.wait()
+    return p.pid
 
 
 class Login(unittest.TestCase):
@@ -665,6 +689,109 @@ class Binding(unittest.TestCase):
         self.assertIn("the username field went away", out)
         self.assertNotIn("fill", self.f.commands())
         self.assertNotIn("user", self.f.page_state())
+
+
+class Hold(unittest.TestCase):
+    """A sign-in holds the session's browser from its first look at the page to its last, so no other command reads
+    the page meanwhile; --scrub frees the browser after a sign-in that was killed."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.f = Fake(pathlib.Path(self.tmp.name))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_every_command_of_a_sign_in_carries_the_token_and_the_hold_ends_with_it(self):
+        rc, out = self.f.run("--user", "e4", "--password", "e6")
+        self.assertEqual(rc, 0, out)
+        calls = self.f.cli_calls()
+        self.assertEqual(calls[0]["args"][:2], ["--raw", "eval"])   # held from its first look at the page
+        self.assertTrue(all(c["held"] and c["token"] == c["held"] for c in calls), calls)
+        self.assertFalse(self.f.marker().exists())
+
+    def test_a_held_browser_is_refused_before_anything_is_asked(self):
+        self.f.hold(pid=dead_pid())
+        rc, out = self.f.run("--password", "e6")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("a sign-in already holds this session's browser", out)
+        self.assertIn("run playwright-login --scrub", out)
+        self.assertEqual((self.f.cli_calls(), self.f.kpxc_runs()), ([], []))
+        self.assertEqual(self.f.marker().read_text().splitlines()[0], "t0k3n")   # left alone
+
+    def test_a_refusal_ends_the_hold(self):
+        self.f.page(url="http://example.com/login")
+        rc, out = self.f.run("--password", "e6")
+        self.assertEqual(rc, 1, out)
+        self.assertFalse(self.f.marker().exists())
+
+    def test_a_page_that_could_not_be_cleaned_stays_held(self):
+        self.f.page(after="stuck", signal_on="submit", tab_close_fails=True, close_fails=True)
+        rc, out = self.f.run("--password", "e6")
+        self.assertEqual(rc, 1, out)
+        self.assertTrue(self.f.marker().exists())
+        self.assertEqual(stat.S_IMODE(self.f.marker().stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.f.marker().parent.stat().st_mode), 0o700)
+
+    def test_a_killed_sign_in_stays_held_until_scrubbed(self):
+        self.f.client(login="alice", password=SECRET, hang=True)   # KeePassXC's dialog left open
+        p = self.f.start("--password", "e6")
+        self.f.wait_for_keepassxc()
+        p.kill()
+        p.communicate(timeout=30)
+        token = self.f.marker().read_text().splitlines()[0]
+        before, during = self.f.outdir / "unrelated.png", self.f.outdir / "page-9.yml"
+        os.utime(before, (time.time() - 3600,) * 2)
+        during.write_text("written while the sign-in held the browser")
+        (self.f.state / "cli-calls.jsonl").unlink()
+        rc, out = self.f.run("--scrub")
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(self.f.page_state().get("closed"))
+        self.assertIn("requests", self.f.commands())
+        self.assertEqual((before.exists(), during.exists()), (True, False))
+        self.assertFalse(self.f.marker().exists())
+        self.assertTrue(all(c["token"] == token for c in self.f.cli_calls()))
+        self.assertIn("closed the tab a cut-short sign-in left", out)
+        self.assertIn("deleted 1 file", out)
+        use = self.f.uses()[-1]
+        self.assertEqual((use["mode"], use["result"], use["cleared"]), ("scrub", "ok", "tab closed"))
+
+    def test_scrub_waits_for_a_sign_in_that_is_still_running(self):
+        self.f.client(login="alice", password=SECRET, hang=True)
+        p = self.f.start("--password", "e6")
+        self.f.wait_for_keepassxc()
+        rc, out = self.f.run("--scrub")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("still signing in", out)
+        self.assertTrue(self.f.marker().exists())
+        self.assertNotIn("tab-close", self.f.commands())
+        p.send_signal(signal.SIGTERM)   # unlike a kill, a signal lets the sign-in end its own hold
+        p.communicate(timeout=30)
+        self.assertFalse(self.f.marker().exists())
+
+    def test_scrub_with_nothing_held(self):
+        rc, out = self.f.run("--scrub")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("nothing to do", out)
+        self.assertEqual(self.f.cli_calls(), [])
+
+    def test_scrub_that_cannot_close_keeps_the_browser_held(self):
+        self.f.hold(pid=dead_pid())
+        self.f.page(tab_close_fails=True, close_fails=True)
+        rc, out = self.f.run("--scrub")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("the browser stays blocked", out)
+        self.assertTrue(self.f.marker().exists())
+
+    def test_scrub_uses_the_browser_the_sign_in_used(self):
+        self.f.hold(pid=dead_pid(), browser="alpha")
+        rc, out = self.f.run("--scrub")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual({c["session"] for c in self.f.cli_calls()}, {"alpha"})
+
+    def test_scrub_takes_no_other_options(self):
+        for args in (("--scrub", "-s", "alpha"), ("--scrub", "--user", "e4"), ("--scrub", "--passkey")):
+            self.assertEqual(self.f.run(*args)[0], 2, args)
 
 
 SIG = "c2lnbmF0dXJl-" + "Zm9v" * 6     # the answer's signature: never printed, never an argument

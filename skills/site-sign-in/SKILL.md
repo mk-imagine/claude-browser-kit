@@ -23,6 +23,7 @@ allowed-tools: Bash(playwright-cli:*)
   - KeePassXC with no connection: ask the user before running `playwright-login --connect`. That command opens KeePassXC's dialog so the user can approve and name the connection, once.
 - **The helper logs every run for the user** in `~/.local/state/playwright-login/uses.jsonl`, with no passwords or passkey answers. Never edit or delete that file.
 - **Give every `playwright-login` call a Bash timeout of 360000 ms.** The helper waits up to 5 minutes for the user to answer KeePassXC or the dialog, and the default timeout would kill it partway through.
+- **Run nothing else in the browser while the helper runs.** It holds the browser until the password is off the page, and `playwright-cli` refuses other commands meanwhile.
 
 ## Password sign-in
 
@@ -82,6 +83,9 @@ It prints the reason. Each message below is shortened to its first words.
 | `predates passkey support` | Ask the user to run `playwright-cli-pull` if they haven't, then to start a new Claude Code session. |
 | `relay is not at`, or `closed the connection` | KeePassXC isn't running, or its browser integration is off. Ask the user. |
 | `cannot write the use log` | Ask the user to fix the file or its folder. The helper won't run without its log. |
+| `a sign-in already holds this session's browser`, or `playwright-cli` says `a sign-in holds this session's browser` | If a `playwright-login` you started is still running, wait for it. If not, a sign-in was cut short: run `playwright-login --scrub`, tell the user, then sign in again. |
+| `still signing in` (from `--scrub`) | A `playwright-login` is still running. Wait for it to finish. |
+| `the browser stays blocked` (from `--scrub`) | Tell the user. Ending the Claude Code session removes the browser. |
 | `playwright-cli-pull` (the images are missing or not pinned) | Ask the user to run `playwright-cli-pull`. |
 | The site's own page says it could not sign you in, asks you to try another device, or reports unusual activity | The site refuses automated browsers. Tell the user. Don't retry, and don't try to disguise the browser to get past it. |
 | Anything else | Tell the user what it said, and don't retry on your own. |
