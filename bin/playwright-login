@@ -56,6 +56,14 @@ The password never reaches Claude:
   sandbox, as it does when sandbox.excludedCommands lists it.
 - The password goes into the browser on stdin, through `playwright-cli
   fill-secret`, so it is on no command line.
+- It goes only into the field the helper checked. The helper marks that field
+  with a random attribute and fills it through a selector for the mark, which
+  matches nothing once that field or its page is gone; in a frame within the
+  page, which only a snapshot ref reaches, it fills through that ref, which the
+  browser ties to the frame's document. Right before the fill it checks the
+  field again, so a page that changed while the password was fetched (moved to
+  another site, replaced the field, or pointed its form elsewhere) stops the
+  run with nothing filled.
 - Then: snapshots show password fields in plain text, the network log keeps
   the login request's body, and some actions save a snapshot to the output
   folder. So after submitting, the helper waits for the page to drop the
@@ -101,6 +109,8 @@ import html
 import json
 import os
 import pathlib
+import re
+import secrets
 import signal
 import struct
 import subprocess
@@ -133,8 +143,13 @@ CLIENT_FLAGS = ["--init", "--network", "none", "--cap-drop=ALL", "--security-opt
                 "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,size=16m", "--memory", "128m",
                 "--pids-limit", "64"]
 
-INSPECT = ("el => JSON.stringify({type: el.type || '', url: el.ownerDocument.location.href,"
-           " form: !!el.form, action: el.form ? el.form.action : ''})")
+# The field a target names, as JSON: its type, its page, its form, how many frames down it is, and the mark the
+# helper put on it, if any. {mark} is where inspect_field() marks it.
+FIELD = ("el => {{ {mark}let depth = 0;"
+         " for (let w = el.ownerDocument.defaultView; w !== w.top; w = w.parent) depth++;"
+         " return JSON.stringify({{type: el.type || '', url: el.ownerDocument.location.href, form: !!el.form,"
+         " action: el.form ? el.form.action : '', depth, mark: el.getAttribute('data-playwright-login')}}); }}")
+REF = re.compile(r"(f\d+)?e\d+")   # a snapshot ref, such as e12 or, in a frame, f2e7
 # The passkey request the page is holding (see the browser image's pw-passkey.js), and the page's own origin.
 PENDING = ("JSON.stringify({held: window.__pwPasskey ? window.__pwPasskey.pending() : 'none',"
            " origin: location.origin, href: location.href})")
@@ -484,6 +499,42 @@ def keepassxc_login(url, username):
     return RECORD["login"], secret
 
 
+def inspect_field(b, target, nonce):
+    """The field target names, which this marks with nonce, so that the fill goes to this field and no other."""
+    return b.eval_json(FIELD.format(mark=f"el.setAttribute('data-playwright-login', '{nonce}'); "), target)
+
+
+def bound_target(target, field, nonce):
+    """Where the fill goes: the marked field itself. On the page's own frame, a selector for the mark, which
+    matches nothing once that field or its page is gone. In a frame within the page, which only a snapshot ref
+    reaches, that ref, which the browser ties to the frame's document."""
+    if field["depth"] == 0:
+        return f'[data-playwright-login="{nonce}"]'
+    if not REF.fullmatch(target):
+        raise Stop(f"{target} is in a frame within the page: pass the field's ref from the snapshot instead")
+    return target
+
+
+def recheck(b, target, nonce, url, what):
+    """Right before the fill: is the marked field still there, on the origin the login was fetched for, in a form
+    that sends it over https? If not, stop with nothing filled."""
+    p = b.cli("--raw", "eval", FIELD.format(mark=""), target, check=False)
+    try:
+        now = json.loads(json.loads(p.stdout.decode().strip())) if p.returncode == 0 else {}
+    except ValueError:
+        now = {}
+    if not isinstance(now, dict) or now.get("mark") != nonce:
+        raise Stop(f"the {what} field went away while waiting for the login: the page changed, so nothing was "
+                   "filled. Take a new snapshot to see where the page is, then run playwright-login again")
+    was, is_ = urlsplit(url), urlsplit(now["url"])
+    if (is_.scheme, is_.netloc) != (was.scheme, was.netloc):
+        raise Stop(f"the page moved from {was.scheme}://{was.netloc} to {is_.scheme}://{is_.netloc} while waiting "
+                   "for the login, so nothing was filled. Take a new snapshot, then run playwright-login again")
+    if now["form"] and urlsplit(now["action"]).scheme not in ("https", "javascript"):
+        raise Stop(f"refusing: while waiting for the login, the form changed to send the {what} to "
+                   f"{page_address(now['action'])}, which is not https; nothing was filled")
+
+
 def submit(b, opts, field, target):
     """Submit the form holding target: through --submit's button, the form itself, or Enter."""
     if opts.submit:
@@ -499,7 +550,8 @@ def login(opts):
         raise Stop("the dialog asks only for the password: ask the user for their username and rerun with "
                    "--as <username>, or leave out --user if the page already has the username")
     b = Browser()
-    field = b.eval_json(INSPECT, opts.password)
+    nonce = secrets.token_hex(8)
+    field = inspect_field(b, opts.password, nonce)
     url = field["url"]
     RECORD["page"] = page_address(url)
     if field["type"] != "password":
@@ -509,8 +561,10 @@ def login(opts):
         raise Stop(f"refusing to send a password to a page that is not https: {url}")
     if field["form"] and urlsplit(field["action"]).scheme not in ("https", "javascript"):
         raise Stop(f"refusing: the form would send the password to {field['action']}, which is not https")
+    target = bound_target(opts.password, field, nonce)
     say(f"login page {url}")
     user, secret = fetch_login(url, opts.username, source)
+    recheck(b, target, nonce, url, "password")
 
     # Where the password may be: "filling" once fill-secret starts (it may land after any check), "filled" once it
     # returns, "stuck" once settle() could not get it off the page, None again once the page was found clean.
@@ -519,12 +573,12 @@ def login(opts):
         if opts.user:
             b.cli("--raw", "fill", opts.user, user)
         exposed = "filling"
-        p = b.cli("fill-secret", opts.password, stdin=(secret + "\n").encode(), check=False)
+        p = b.cli("fill-secret", target, stdin=(secret + "\n").encode(), check=False)
         exposed = "filled"
         if p.returncode != 0:   # it may still have filled the field
             raise Stop("filling the password failed: " + (p.stdout + p.stderr).decode(errors="replace")[-300:])
         RECORD["filled"] = "username and password" if opts.user else "password"
-        p = submit(b, opts, field, opts.password)
+        p = submit(b, opts, field, target)
         say(f"filled the login {user!r} and submitted it")
         if p.returncode != 0:   # a navigation can end the command early, so look at the page regardless
             say("the submit step reported: " + (p.stdout + p.stderr).decode(errors="replace").strip()[-200:])
@@ -547,7 +601,8 @@ def username_step(opts):
     if source == "dialog" and not opts.username:
         raise Stop("with the dialog, the username comes from --as: ask the user for it, then rerun with --as")
     b = Browser()
-    field = b.eval_json(INSPECT, opts.user)
+    nonce = secrets.token_hex(8)
+    field = inspect_field(b, opts.user, nonce)
     url = field["url"]
     RECORD["page"] = page_address(url)
     if field["type"] == "password":
@@ -556,6 +611,7 @@ def username_step(opts):
         raise Stop(f"refusing to ask KeePassXC for a login for a page that is not https: {url}")
     if field["form"] and urlsplit(field["action"]).scheme not in ("https", "javascript"):
         raise Stop(f"refusing: the form would send the username to {field['action']}, which is not https")
+    target = bound_target(opts.user, field, nonce)
     say(f"username page {url}")
     if source == "dialog":
         user = RECORD["login"] = opts.username
@@ -565,9 +621,10 @@ def username_step(opts):
         del secret   # only the username goes into this page; the password stays redacted
     if not user:
         raise Stop("the login KeePassXC holds for this site has no username")
-    b.cli("--raw", "fill", opts.user, user)
+    recheck(b, target, nonce, url, "username")
+    b.cli("--raw", "fill", target, user)
     RECORD["filled"] = "username"
-    p = submit(b, opts, field, opts.user)
+    p = submit(b, opts, field, target)
     say(f"filled the username {user!r} and submitted it")
     if p.returncode != 0:   # a navigation can end the command early, so look at the page regardless
         say("the submit step reported: " + (p.stdout + p.stderr).decode(errors="replace").strip()[-200:])

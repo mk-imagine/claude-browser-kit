@@ -70,6 +70,8 @@ It prints the reason. Each message below is shortened to its first words.
 | `no login for this site`, or `no passkey for this site` | The site isn't in the database, or the user denied the dialog. Ask the user. Don't try another way in. |
 | `has N logins for this site` | Ask the user which account, then rerun with `--as <username>`. |
 | `not a password field` | Take a snapshot and pass the password field's ref with `--password`. |
+| `went away while waiting for the login`, or `the page moved from` | The page changed while KeePassXC or the user was asked, so nothing was filled. Take a snapshot, make sure the page is the sign-in page you meant, then run the helper again. If it keeps happening, tell the user. |
+| `is in a frame within the page` | The field is inside a frame. Pass its ref from the snapshot with `--password` (or `--user`). |
 | `refusing ... not https` | Stop and tell the user. Never sign in over `http`. |
 | `did not answer within`, `denied in KeePassXC`, or `dialog timed out` | KeePassXC's dialog went unanswered or was denied. Ask the user before trying again. |
 | `the tab was closed` | The password stayed on the page or in its address, or the helper stopped before the page dropped it, so the helper closed the tab. Open a new tab with `playwright-cli tab-new` and tell the user. |

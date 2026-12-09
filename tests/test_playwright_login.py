@@ -72,6 +72,8 @@ elif mode == "login":
     send({{"relay": "login", "name": "Example", "login": client["login"], "password": client["password"]}})
 elif mode == "passkey":
     send({{"relay": "passkey", "credential": client["credential"]}})
+if client.get("then_page"):   # the page changed while KeePassXC asked the user
+    pf = state / "page.json"; pg = json.loads(pf.read_text()); pg.update(client["then_page"]); pf.write_text(json.dumps(pg))
 sys.exit(0)
 """
 
@@ -93,7 +95,9 @@ while True:
 # "signal_on" names one step (fill, fill-secret, submit, snapshot) after which the page sends the helper SIGTERM,
 # once, as Claude Code does when a command times out or the user presses Esc. "fill_partly": fill-secret fills the
 # field, then fails. "snapshot_fails" (true, or how many times), "href_fails", "tab_close_fails", "close_fails":
-# those commands fail, as they can while a page navigates.
+# those commands fail, as they can while a page navigates. Targets resolve as the real CLI's do: the helper's
+# [data-playwright-login="<mark>"] only while the page holds that "mark", and a snapshot ref (e6, f2e6) only until
+# the page changes ("refs_stale"). "depth": how many frames down the field is.
 FAKE_CLI = r"""#!{python}
 import json, os, pathlib, sys
 state = pathlib.Path(os.environ["FAKE_STATE"])
@@ -104,6 +108,12 @@ with open(state / "cli-calls.jsonl", "a") as f:
     f.write(json.dumps({{"args": args, "stdin": stdin, "session": os.environ.get("PLAYWRIGHT_CLI_SESSION")}}) + "\n")
 raw = args[0] == "--raw"
 cmd, rest = (args[1], args[2:]) if raw else (args[0], args[1:])
+import re
+def resolve(target):
+    m = re.fullmatch(r'\[data-playwright-login="([0-9a-f]+)"\]', target)
+    stale = page.get("refs_stale") and re.fullmatch(r"(f\d+)?e\d+", target)
+    if (m and page.get("mark") != m.group(1)) or (not m and stale):
+        print("### Error"); print(target + " does not match any elements."); sys.exit(1)
 def save(): (state / "page.json").write_text(json.dumps(page))
 def maybe_signal(step):
     if page.get("signal_on") == step and not page.get("signaled"):
@@ -131,6 +141,7 @@ if cmd == "passkey-answer":
     page.update(answered=json.loads(stdin), held=None, url="https://example.com/console", title="Console"); save()
     print(json.dumps("answered"))
 elif cmd == "fill-secret":
+    resolve(args[1])
     if page.get("fill_fails"):
         sys.stderr.buffer.write(("error filling " + stdin.strip()).encode()); sys.exit(1)
     page["value"] = stdin[:-1]; save()
@@ -138,18 +149,25 @@ elif cmd == "fill-secret":
         sys.stderr.buffer.write(b"### Error: the page changed while filling"); sys.exit(1)
     maybe_signal("fill-secret")
 elif cmd == "fill":
+    resolve(rest[0])
     page["user"] = rest[1]; save()
     maybe_signal("fill")
 elif cmd == "eval":
     fn = rest[0]
+    if len(rest) > 1:
+        resolve(rest[1])
     if "__pwPasskey.pending()" in fn:
         print(json.dumps(json.dumps({{"held": page.get("held"), "origin": "/".join(page["url"].split("/")[:3]),
                                      "href": page["url"]}})))
     elif "__pwPasskey.cancel()" in fn:
         page.update(held=None, canceled=True); save()
     elif "type: el.type" in fn:
+        marked = re.search(r"setAttribute\('data-playwright-login', '([0-9a-f]+)'\)", fn)
+        if marked:
+            page["mark"] = marked.group(1); save()
         print(json.dumps(json.dumps({{"type": page["type"], "url": page["url"], "form": page["form"],
-                                     "action": page["action"]}})))
+                                     "action": page["action"], "depth": page.get("depth", 0),
+                                     "mark": page.get("mark")}})))
     elif "requestSubmit" in fn:
         submit()
     elif fn == "location.href":
@@ -187,6 +205,8 @@ state = pathlib.Path(os.environ["FAKE_STATE"])
 with open(state / "osascript-calls.jsonl", "a") as f:
     f.write(json.dumps(sys.argv[1:]) + "\n")
 answer = json.loads((state / "dialog.json").read_text())
+if answer.get("then_page"):   # the page changed while the user typed
+    pf = state / "page.json"; pg = json.loads(pf.read_text()); pg.update(answer["then_page"]); pf.write_text(json.dumps(pg))
 sys.stdout.write(answer.get("stdout", ""))
 sys.stderr.write(answer.get("stderr", ""))
 sys.exit(answer.get("code", 0))
@@ -320,7 +340,8 @@ class Login(unittest.TestCase):
         self.assertNoSecret(out)
         calls = [(c["args"], c["stdin"]) for c in self.f.cli_calls()]
         self.assertIn((["--raw", "fill", "e4", "alice"], ""), calls)
-        self.assertEqual([c for c in calls if c[0][0] == "fill-secret"], [(["fill-secret", "e6"], SECRET + "\n")])
+        marked = '[data-playwright-login="%s"]' % self.f.page_state()["mark"]
+        self.assertEqual([c for c in calls if c[0][0] == "fill-secret"], [(["fill-secret", marked], SECRET + "\n")])
         self.assertTrue(self.f.page_state()["submitted"])
         self.assertIn("requests", self.f.commands())
         self.assertIn("the page is now https://example.com/home ('Home')", out)
@@ -561,6 +582,89 @@ class Settle(unittest.TestCase):
         self.assertTrue(self.f.page_state().get("browser_closed"))
         self.assertIn("the password stayed on the page after its password fields were cleared", out)
         self.assertEqual(self.f.uses()[-1]["cleared"], "browser closed")
+
+
+MOVED = {"url": "https://other.example/login", "mark": None, "refs_stale": True}   # another page took its place
+
+
+class Binding(unittest.TestCase):
+    """The password goes only into the field the helper checked: a page that changed while the login was fetched
+    gets nothing."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.f = Fake(pathlib.Path(self.tmp.name))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    assertNoSecret = Login.assertNoSecret
+
+    def changed(self, then_page, *args):
+        self.f.client(login="alice", password=SECRET, then_page=then_page)
+        rc, out = self.f.run(*(args or ("--user", "e4", "--password", "e6")))
+        self.assertEqual(rc, 1, out)
+        self.assertNoSecret(out)
+        self.assertFalse({"fill", "fill-secret", "press", "click"} & set(self.f.commands()), out)
+        self.assertEqual((self.f.page_state()["value"], self.f.page_state().get("user")), ("", None))
+        self.assertIn("nothing was filled", out)
+        self.assertNotIn("filled", self.f.uses()[-1])
+        return out
+
+    def test_the_password_goes_into_the_marked_field_only(self):
+        rc, out = self.f.run("--user", "e4", "--password", "e6")
+        self.assertEqual(rc, 0, out)
+        mark = self.f.page_state()["mark"]
+        self.assertRegex(mark, r"^[0-9a-f]{16}$")
+        fills = [c["args"] for c in self.f.cli_calls() if c["args"][0] == "fill-secret"]
+        self.assertEqual(fills, [["fill-secret", '[data-playwright-login="%s"]' % mark]])
+        self.f.page()
+        self.assertEqual(self.f.run("--password", "e6")[0], 0)
+        self.assertNotEqual(self.f.page_state()["mark"], mark)   # a new mark every run
+
+    def test_a_page_that_moved_to_another_site_gets_nothing(self):
+        out = self.changed(MOVED)
+        self.assertIn("the password field went away while waiting for the login", out)
+
+    def test_a_field_replaced_on_the_same_page_gets_nothing(self):
+        self.changed({"mark": None})
+
+    def test_a_form_pointed_elsewhere_gets_nothing(self):
+        out = self.changed({"action": "http://other.example/collect?token=abc"})
+        self.assertIn("the form changed to send the password to http://other.example/collect, which is not https", out)
+        self.assertNotIn("token=abc", out)
+
+    def test_the_same_field_after_its_page_changed_its_address(self):   # history.pushState: the same page
+        self.f.client(login="alice", password=SECRET, then_page={"url": "https://example.com/login?step=2"})
+        rc, out = self.f.run("--password", "e6")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("fill-secret", self.f.commands())
+
+    def test_a_field_in_a_frame_is_filled_through_its_ref(self):
+        self.f.page(depth=1)
+        rc, out = self.f.run("--password", "f2e6")
+        self.assertEqual(rc, 0, out)
+        self.assertIn(["fill-secret", "f2e6"], [c["args"] for c in self.f.cli_calls()])
+
+    def test_a_frame_that_changed_gets_nothing(self):
+        self.f.page(depth=1)
+        self.changed({"mark": None, "refs_stale": True}, "--password", "f2e6")
+
+    def test_a_field_in_a_frame_needs_its_ref(self):
+        self.f.page(depth=1)
+        rc, out = self.f.run()   # the default target, input[type=password], is no ref
+        self.assertEqual(rc, 1, out)
+        self.assertIn("is in a frame within the page: pass the field's ref", out)
+        self.assertEqual(self.f.kpxc_runs(), [])
+
+    def test_the_username_page_is_bound_too(self):
+        self.f.page(type="email", fields=0, after="password")
+        self.f.client(login="alice", password=SECRET, then_page=MOVED)
+        rc, out = self.f.run("--username-only", "--user", "e3")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("the username field went away", out)
+        self.assertNotIn("fill", self.f.commands())
+        self.assertNotIn("user", self.f.page_state())
 
 
 SIG = "c2lnbmF0dXJl-" + "Zm9v" * 6     # the answer's signature: never printed, never an argument
@@ -904,7 +1008,8 @@ class Dialog(unittest.TestCase):
         self.assertNoSecret(out)
         calls = [(c["args"], c["stdin"]) for c in self.f.cli_calls()]
         self.assertIn((["--raw", "fill", "e4", "bob"], ""), calls)
-        self.assertEqual([c for c in calls if c[0][0] == "fill-secret"], [(["fill-secret", "e6"], SECRET + "\n")])
+        marked = '[data-playwright-login="%s"]' % self.f.page_state()["mark"]
+        self.assertEqual([c for c in calls if c[0][0] == "fill-secret"], [(["fill-secret", marked], SECRET + "\n")])
         self.assertIn("requests", self.f.commands())
         self.assertIn("the page is now https://example.com/home ('Home')", out)
         self.assertEqual(self.f.kpxc_runs(), [])
@@ -915,6 +1020,14 @@ class Dialog(unittest.TestCase):
         self.assertNotIn("example.com", script)   # the page's host is an argument, never AppleScript
         self.assertTrue(prompt.startswith("Password for bob at example.com\n"), prompt)
         self.assertEqual(limit, "30")
+
+    def test_a_page_that_moved_while_the_user_typed_gets_nothing(self):
+        self.f.dialog(stdout=SECRET + "\n", then_page=MOVED)
+        rc, out = self.f.run("--password", "e6", "--as", "bob")
+        self.assertEqual(rc, 1, out)
+        self.assertNoSecret(out)
+        self.assertIn("nothing was filled", out)
+        self.assertNotIn("fill-secret", self.f.commands())
 
     def test_the_log_says_the_user_was_asked(self):
         self.f.run("--password", "e6", "--as", "bob")
