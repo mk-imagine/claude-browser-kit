@@ -1,0 +1,4 @@
+__pycache__/
+.playwright-cli/
+# The plugin's commands live in bin/, which global ignore files often exclude.
+!bin/
