@@ -669,9 +669,25 @@ UPSTREAM_SKILL = textwrap.dedent("""\
     ## Open parameters
 
     ```bash
-    # Connect to the browser profile of the user via Playwright Extension (chrome, msedge, ...).
+    # Connect to the default browser profile of the user via Playwright Extension.
+    # Use --extension=msedge for Microsoft Edge.
     # The session name is the title of the tab group; pick a color to tell sessions apart.
-    playwright-cli attach --extension=chrome
+    playwright-cli attach --extension=chrome --session=finance --session-color=blue
+    playwright-cli -s=finance goto https://example.com
+    # Detach and close the tabs of the session, when the user does not need them
+    playwright-cli -s=finance detach --close-tabs
+
+    # To connect to a different browser profile, list the browsers and the browser profiles
+    # available to attach. Each entry gives the command to attach to it.
+    playwright-cli list --all
+    playwright-cli attach --cdp="extension://chrome/Profile 1"
+
+    # Connect to a running Chrome or Edge with remote debugging enabled
+    playwright-cli attach --cdp=remote-debugging://chrome
+
+    # Launch the dashboard for UI review
+    playwright-cli show --annotate
+
     # Close the browser
     playwright-cli close
     ```
@@ -731,8 +747,10 @@ class Rewrite(unittest.TestCase):
             "allowed-tools: Bash(playwright-cli:*)\n---\n"))
         self.assertIn(self.sync.TITLE + self.sync.SETUP, text)
         for gone in ("## Installation", "npm install", "playwright-cli close-all", "# Close all browsers",
-                     "playwright-cli kill-all", "attach --extension", "Connect to the browser profile",
-                     "playwright-tests.md", "test-generation.md", "npx playwright:*"):
+                     "playwright-cli kill-all", "attach --", "browser profile", "--extension",
+                     "Playwright Extension", "tab group", "-s=finance", "detach", "list --all", "available to attach",
+                     "remote debugging", "show --annotate", "dashboard", "playwright-tests.md", "test-generation.md",
+                     "npx playwright:*"):
             self.assertNotIn(gone, text.replace(self.sync.SETUP, ""))
         for kept in ("## Quick start", "# Close the browser\nplaywright-cli close\n", "## Specific tasks",
                      "references/tracing.md"):
@@ -761,6 +779,15 @@ class Rewrite(unittest.TestCase):
     def test_new_npx_mention(self):
         self.edit("## Quick start\n", "## Quick start\n\nOr run `npx playwright-cli open`.\n")
         self.assert_rejects("SKILL.md still mentions ['npx']")
+
+    def test_removed_line_reworded(self):
+        self.edit("# Connect to the default browser profile of the user", "# Connect to the everyday profile of the user")
+        self.assert_rejects("SKILL.md no longer has the lines the rewrite removes: "
+                            "['# Connect to the default browser profile of the user']")
+
+    def test_new_extension_mention(self):
+        self.edit("## Quick start\n", "## Quick start\n\nOr connect to your browser with `--extension=chrome`.\n")
+        self.assert_rejects("SKILL.md still mentions ['--extension']")
 
     def test_new_close_all_spelling(self):
         self.edit("playwright-cli open https://example.com", "playwright-cli --raw close-all")

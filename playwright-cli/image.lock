@@ -1,7 +1,7 @@
 # Written by playwright-cli-sync. The playwright-cli shim and playwright-login run exactly these images.
-# @playwright/cli 0.1.25, pulled as ghcr.io/mk-imagine/playwright-cli:latest
-browser=ghcr.io/mk-imagine/playwright-cli@sha256:c5a72a1ae8016030aa756ab75a0126a25fd03b83d3d8969b559893542689ce03
+# @playwright/cli 0.1.26, pulled as ghcr.io/mk-imagine/playwright-cli:latest
+browser=ghcr.io/mk-imagine/playwright-cli@sha256:d4d81d158175d54a05c4bec1a7ea115e232d79bcd9a656aed52527ccd5b9ed45
 # egress proxy, pulled as ghcr.io/mk-imagine/playwright-egress:latest
-proxy=ghcr.io/mk-imagine/playwright-egress@sha256:1aaa99ee8564368d84e5ab596eea923230f351a64409bec63ec156931512939b
+proxy=ghcr.io/mk-imagine/playwright-egress@sha256:c46b124145e2f9fb96c0ab97453632b10d087ce31a876fa99d3a83c169fa18bf
 # KeePassXC client for playwright-login, pulled as ghcr.io/mk-imagine/playwright-kpxc:latest
-kpxc=ghcr.io/mk-imagine/playwright-kpxc@sha256:44186218e2b508be042f916a16ed0e60fb001598c99b632aa9a04b58cc20dc2b
+kpxc=ghcr.io/mk-imagine/playwright-kpxc@sha256:2a214d89e6607333c296bf1d1b92ce559bdf50f47cc8e10e8ca24c099335a769

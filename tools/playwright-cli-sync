@@ -93,6 +93,17 @@ SETUP = """## In this setup
 TITLE = "# Browser Automation with playwright-cli\n\n"
 # References whose instructions run Playwright Test (npx playwright test, npm init playwright) on the host.
 DROP_REFS = ("playwright-tests.md", "test-generation.md")
+# Lines of the upstream SKILL.md that rewrite() removes, for commands this setup does not support: each line holding
+# one of DROP_WITH_COMMENT, with the `# comment` line just above it, then each line holding one of DROP_ALONE.
+# Every entry must still occur upstream, so a reworded line stops the sync instead of surviving the rewrite.
+DROP_WITH_COMMENT = ("playwright-cli close-all", "playwright-cli kill-all", "attach --extension", "attach --cdp",
+                     "detach", "playwright-cli show --annotate")
+DROP_ALONE = ("# Connect to the default browser profile of the user", "# Use --extension=",
+              "# The session name is the title of the tab group", "# Connect to a running", "-s=finance goto",
+              "# To connect to a different browser profile", "# available to attach", "playwright-cli list --all")
+# Text that must not survive anywhere in SKILL.md outside the "In this setup" section.
+BANNED = ("npx", "npm install", "close-all", "kill-all", "attach --", "--extension", "Playwright Extension",
+          "list --all")
 
 
 class RewriteError(Exception):
@@ -125,6 +136,9 @@ def rewrite(src, dst, version):
     shutil.copytree(src, dst)
     skill = dst / "SKILL.md"
     text = skill.read_text()
+    missing = [n for n in DROP_WITH_COMMENT + DROP_ALONE if n not in text]
+    if missing:
+        raise RewriteError(f"SKILL.md no longer has the lines the rewrite removes: {missing}")
 
     match = re.match(r"---\n(.*?)\n---\n", text, re.S)
     if not match:
@@ -141,12 +155,8 @@ def rewrite(src, dst, version):
     text = text.replace(TITLE, TITLE + SETUP, 1)
 
     text = drop_section(text, "## Installation")
-    text = drop_lines(text, ["playwright-cli close-all", "playwright-cli kill-all",
-                             "attach --extension", "attach --cdp", "detach",
-                             "playwright-cli show --annotate"])
-    text = drop_lines(text, ["# Connect to the browser profile of the user",
-                             "# The session name is the title of the tab group",
-                             "# Connect to a running", "-s=finance goto"], with_comment_above=False)
+    text = drop_lines(text, DROP_WITH_COMMENT)
+    text = drop_lines(text, DROP_ALONE, with_comment_above=False)
     for ref in DROP_REFS:
         line = re.compile(rf"^\* .*\(references/{re.escape(ref)}\)\n", re.M)
         text, n = line.subn("", text)
@@ -155,7 +165,7 @@ def rewrite(src, dst, version):
         (dst / "references" / ref).unlink()
 
     upstream_part = text.replace(SETUP, "")
-    leftovers = [w for w in ("npx", "npm install", "close-all", "kill-all", "attach --") if w in upstream_part]
+    leftovers = [w for w in BANNED if w in upstream_part]
     if leftovers:
         raise RewriteError(f"SKILL.md still mentions {leftovers}")
     skill.write_text(text)
